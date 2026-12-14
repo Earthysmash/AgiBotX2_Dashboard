@@ -1,4 +1,10 @@
-# X2 Reception Console
+# AgiBot Console (X2 Ultra + D1 EDU) — โฟลเดอร์รวมทดลอง
+
+โฟลเดอร์นี้รวม **X2 Console** กับโปรเจกต์ **D1 EDU** (`d1\`) ไว้ใน dashboard เดียว เลือกหุ่นได้ที่ปุ่ม **X2 Ultra / D1 EDU** บนแถบซ้าย
+หรือเมนูหุ่นมุมขวาบน เมนูซ้าย แถบสถานะ และการแจ้งเตือนเปลี่ยนตามหุ่นที่เลือก (จำค่าไว้ใน `data/config.json`)
+ต้นฉบับ `C:\X2\X2Console` และโฟลเดอร์ D1 เดิมไม่ได้ถูกแก้ — ส่วน D1 ดูหัวข้อ [D1 EDU](#d1-edu-โฟลเดอร์-d1--โค้ด-d1-เดิม-ไม่ได้แก้) ด้านล่าง
+
+## X2 Ultra
 
 โปรแกรมคุมหุ่น AgiBot X2 Ultra สำหรับงานต้อนรับ (reception): ทำแผนที่ (SLAM), ตั้ง waypoint พร้อมทิศหัน, วางเส้นทางเอง, พาแขกไปห้อง และทัวร์หลายจุด
 หน้าเว็บเป็น **React + Tailwind สไตล์ TailAdmin** (มีโหมดมืด) ฝั่งหลังเป็น Python (FastAPI)
@@ -10,12 +16,12 @@
 
 1. ต้องมี Python 3.10+ บน PC (ติ๊ก "Add python.exe to PATH" ตอนติดตั้ง)
 2. ต่อสาย LAN กับหุ่น และตั้ง IP ของพอร์ต Ethernet บน PC เป็น `10.0.1.100/24` (ทำครั้งเดียว)
-3. ดับเบิลคลิก **`Start-X2-Console.bat`**
-   - ครั้งแรกจะติดตั้งแพ็กเกจ Python เอง (ต้องมีอินเทอร์เน็ต 1 ครั้ง)
-   - browser จะเปิด http://127.0.0.1:8780 ให้อัตโนมัติ
-4. ปิดหน้าต่างดำ (console) เมื่อเลิกใช้
+3. ดับเบิลคลิก **`Start-AgiBot-Console.bat`**
+   - ครั้งแรกจะสร้าง `.venv` ในโฟลเดอร์นี้และติดตั้งแพ็กเกจ Python เอง (ต้องมีอินเทอร์เน็ต 1 ครั้ง)
+   - browser จะเปิด http://127.0.0.1:8780 ให้อัตโนมัติ (port เดียวกับ X2 Console ต้นฉบับ — อย่าเปิดสองตัวพร้อมกัน)
+4. ปิดหน้าต่างดำ (console) เมื่อเลิกใช้ ถ้า D1 server ที่ console เปิดไว้ยังรันอยู่ จะถูกปิดด้วย
 
-ตัวเลือก: `Start-X2-Console.bat --read-only` บล็อกทุกคำสั่งที่เปลี่ยนสถานะหุ่น (ดูอย่างเดียว)
+ตัวเลือก: `Start-AgiBot-Console.bat --read-only` บล็อกทุกคำสั่งที่เปลี่ยนสถานะหุ่น X2 (ดูอย่างเดียว)
 
 ## หน้าต่าง ๆ (เมนูซ้าย)
 
@@ -33,7 +39,26 @@
 
 **การแจ้งเตือน (มุมซ้ายล่าง):** ทุกข้อผิดพลาดบอก **Why** (สาเหตุ) และ **Try** (ต้องทำอะไร) เช่น "Couldn't start mapping — Why: The robot's API at 10.0.1.41:50000 does not offer MappingService/StartMapping right now" ล่างกล่องมีเส้นนับถอยหลัง หมดแล้วกล่องเลื่อนหายเอง (เอาเมาส์ชี้ = หยุดนับ, คลิก = เก็บค้างไว้จนกด ×) ข้อผิดพลาดซ้ำรวมเป็นกล่องเดียว (×2) มี "Technical detail" ให้ดูข้อความดิบจากหุ่น และแจ้งเองเมื่อ: ต่อหุ่นไม่ได้ / หลุด / กลับมา, MQTT หลุด, console server ปิด, trip/tour จบหรือล้มเหลว, relocalize สำเร็จหรือหมดเวลา (สาเหตุจัดกลุ่มใน `x2console/errors.py`)
 
-## ความปลอดภัย
+## D1 EDU (โฟลเดอร์ `d1\` — โค้ด D1 เดิม ไม่ได้แก้)
+
+เลือก **D1 EDU** แล้วเมนูซ้ายเปลี่ยนเป็น:
+
+| หน้า | ทำอะไร |
+|---|---|
+| **Dashboard** | กล้องสด + กรอบ detection (สีเดียวกับหน้า D1), สถานะกล้อง / detector / robot bridge / target, สถานะ motion ที่ bridge รายงาน, จำนวน event |
+| **Control** | **หน้าควบคุมเดิมของ D1** (`d1\dashboard.html`) ฝังไว้ทั้งหน้า: Follow/Teleop, Enable, Stand up, ท่าพิเศษ และปุ่มคีย์บอร์ด ใช้เหมือนเดิม (มีลิงก์เปิดแยกแท็บ) |
+| **Events** | รายการ event แดง/ส้ม/ฟ้า พร้อมภาพหลักฐาน ปุ่ม ยืนยันเหตุการณ์ / แจ้งเตือนผิด |
+| **Survey** | ถ่ายภาพสำรวจพร้อมชื่อจุด ภาพเก็บใน `d1\survey_data` |
+| **Setup** | เปิด/ปิด D1 server บน PC จาก console (= `python live_demo.py`, `live_demo.py --follow` หรือ `detect_web.py --preview-only` ใน `d1\`), log ของ server, คำสั่ง SSH tunnel และคำสั่ง `run_follow.sh` บน D1 ให้ copy (จาก `d1\RUN_FOLLOW_TH.md`) |
+
+- console ส่งต่อให้ D1 server แค่ **อ่านสถานะ, review event, ถ่ายภาพ survey และ STOP** (ปุ่ม **STOP D1** แถบบน = ปุ่ม STOP ของหน้า D1: ปิดสิทธิ์ motion) — การ arm / follow / teleop / stand up / ท่าพิเศษ ส่งจากหน้า Control ของ D1 เท่านั้น server ของ console ปฏิเสธถ้ามาทางอื่น (`x2console/d1.py`)
+- D1 server รันด้วย Python ของเครื่อง (ที่ติดตั้ง flask, opencv, ultralytics ไว้แล้ว) ไม่ใช่ `.venv` ของ console — กำหนด path เองได้ที่ `d1_python` ใน `data/config.json`
+- ต้องให้ port 8080 ว่าง ถ้ามี `live_demo.py` รันจาก terminal อยู่แล้ว console จะใช้ตัวนั้นเลย (ปิด/เปิดจาก console ไม่ได้)
+- log ของ D1 server อยู่ที่ `data/d1-server.log` (ไม่เก็บบรรทัด HTTP ที่สำเร็จ ซึ่งมีหลายบรรทัดต่อวินาที)
+- แจ้งเตือนมุมซ้ายล่าง: D1 server ปิดเอง, กล้องค้าง, robot bridge หลุด / FAULT / หยุด, event ใหม่ (แดง/ส้ม/ฟ้า)
+- สลับหุ่นไม่ได้ระหว่างที่ X2 กำลังนำทาง หรือ D1 เปิด motion อยู่ (กด STOP ก่อน)
+
+## ความปลอดภัย (X2)
 
 - คำสั่งที่เปลี่ยนสถานะหุ่น (ทำแผนที่, บันทึก, เปลี่ยนแผนที่, relocalize, เดินไปห้อง, ทัวร์) **ถามยืนยันทุกครั้ง** และบันทึกใน `data/activity.log`
 - ฝั่ง server ตรวจซ้ำเองด้วย (`x2console/server.py`): รับเฉพาะจากเครื่องนี้ (127.0.0.1), ทุกคำสั่งต้องมี header ยืนยันที่หน้าเว็บส่งหลังกดยืนยันเท่านั้น, ปุ่ม Go ถูกปฏิเสธที่ server ถ้าเช็กลิสต์ไม่ผ่าน
@@ -94,6 +119,7 @@
 .venv\Scripts\python.exe tests\test_server.py    # กฎความปลอดภัยของ JSON API, ทริป, ทัวร์
 .venv\Scripts\python.exe tests\test_planner.py   # A*, via-point, ตัวสั่งเดิน, STOP
 .venv\Scripts\python.exe tests\test_errors.py    # คำอธิบายสาเหตุ error
+.venv\Scripts\python.exe tests\test_d1.py        # ส่วน D1: รัน d1\detect_web.py ของจริง (ไม่ต่อหุ่น/กล้อง) port 8080 ต้องว่าง
 ```
 
 ดูหน้าเว็บโดยไม่ต่อหุ่น (คำสั่งไปที่ API ปลอมเท่านั้น): `.venv\Scripts\python.exe tests\demo_server.py` แล้วเปิด http://127.0.0.1:8790
@@ -103,9 +129,10 @@
 ## โครงสร้าง
 
 ```
-Start-X2-Console.bat   ตัวเปิดโปรแกรม (สร้าง .venv + ติดตั้งแพ็กเกจครั้งแรก)
+Start-AgiBot-Console.bat  ตัวเปิดโปรแกรม (สร้าง .venv + ติดตั้งแพ็กเกจครั้งแรก)
 run.py                 เริ่ม server ที่ 127.0.0.1:8780
-x2console/             Python: aimdk (HTTP API หุ่น), live (MQTT), robot, server (JSON API), planner, navigator, errors, ...
+x2console/             Python: aimdk (HTTP API หุ่น), live (MQTT), robot, server (JSON API), planner, navigator, errors, d1 (เปิด/ปิด + ส่งต่อไป D1 server), ...
+d1/                    โปรเจกต์ D1 EDU เดิม (live_demo.py, detect_web.py, dashboard.html, robot_follow.py, ...)
 web/                   React + Tailwind (src) และ dist ที่ build แล้ว
 tests/                 เทสต์ + demo_server
 tools/robot-inspect/   script ตรวจหุ่นแบบอ่านอย่างเดียว (ผลลัพธ์ไม่ขึ้น git)
@@ -120,4 +147,4 @@ npm run dev      # http://localhost:5173 (ส่ง /api ต่อไปที�
 npm run build    # สร้าง web/dist ที่ console ใช้
 ```
 
-โค้ดหน้าเว็บอยู่ที่ `web/src` (pages: Dashboard, Mapping, Navigation, Reception, Sensors, Activity, Settings) สีและฟอนต์ตาม TailAdmin อยู่ใน `web/src/index.css`
+โค้ดหน้าเว็บอยู่ที่ `web/src` (pages: Dashboard, Mapping, Navigation, Reception, Sensors, Activity, Settings และ `pages/d1/` ของ D1; หุ่นที่เลือกได้อยู่ใน `robots.ts`) สีและฟอนต์ตาม TailAdmin อยู่ใน `web/src/index.css`

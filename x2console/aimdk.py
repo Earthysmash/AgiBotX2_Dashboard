@@ -5,6 +5,7 @@ with confirmed=True (the UI asks the operator first), never in read-only mode, a
 Nothing for joints / kinematics is allowed.
 """
 import json
+import secrets
 import threading
 import time
 import urllib.error
@@ -24,6 +25,21 @@ CONTROL = {
     ("PncService", "ActionResume"), ("PncService", "ActionCancel"),
 }
 NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+NAV_SEND_TIMEOUT = 3.0   # s to wait for a reply to PlanningNaviToPose2D; the X2 sends none (it answers by task state)
+
+
+def new_task_id():
+    """A navigation task id chosen by the console (AgiBot docs: task_id 0 = the PNC generates one and returns it in the
+    reply, which this X2 never sends; Cancel/Pause/Resume/ActionGetState need the exact id)."""
+    return secrets.randbits(62) or 1
+
+
+def _reply_timed_out(exc):
+    """True when the request reached the robot but no reply came in time. urllib wraps connect/send failures in
+    URLError; only the wait for the reply raises a bare timeout."""
+    return isinstance(exc, TimeoutError) and not isinstance(exc, urllib.error.URLError)
 
 
 class RpcError(Exception):
@@ -67,7 +83,9 @@ class AimDK:
         return f"{self.cfg['api_host']}:{self.cfg['map_port']}"
 
     # ------------------------------------------------------------------ core
-    def call(self, service, method, body=None, *, confirmed=False, timeout=10):
+    def call(self, service, method, body=None, *, confirmed=False, timeout=10, no_reply_ok=False):
+        """POST one AimDK RPC. no_reply_ok: the robot takes this request without answering it; a request that was
+        sent but got no reply within `timeout` returns None instead of raising."""
         key = (service, method)
         control = key in CONTROL
         if key not in READ and not control:
@@ -91,6 +109,10 @@ class AimDK:
                 self.log.add("FAILED", f"{method}: HTTP {exc.code} from {target} {msg}")
             raise RpcError(f"{method}: HTTP {exc.code} from {target} {msg}") from exc
         except Exception as exc:
+            if no_reply_ok and _reply_timed_out(exc):
+                if control:
+                    self.log.add("OK", f"{method}: sent ({target} takes it without a reply)")
+                return None
             reason = getattr(exc, "reason", exc)            # URLError wraps the socket error
             if control:
                 self.log.add("FAILED", f"{method}: {reason} at {target} (outcome unknown - not retried)")
@@ -144,7 +166,8 @@ class AimDK:
             b64 = b64.split(",", 1)[1]
         return {"id": str(d.get("map_id", map_id)), "name": d.get("map_name", ""), "png": base64.b64decode(b64),
                 "w": int(d.get("width", 0)), "h": int(d.get("height", 0)), "res": float(d.get("resolution", 20) or 20),
-                "ox": float(d.get("origin_x", 0)), "oy": float(d.get("origin_y", 0))}
+                "ox": float(d.get("origin_x", 0)), "oy": float(d.get("origin_y", 0)),
+                "rotate": float(d.get("rotate_angle", 0) or 0)}
 
     def start_mapping(self, confirmed=False):
         return self.call("MappingService", "StartMapping", {"command": "MappingCommand_START_MAPPING"}, confirmed=confirmed)
@@ -170,16 +193,21 @@ class AimDK:
                          {"command": "RelocalizationCommand_GLOBAL_STOP", "map_id": str(map_id)}, confirmed=confirmed)
 
     def localization_running(self):
-        return bool(self.call("SLAMLocalizationService", "SLAMGetCurrentLocalizationState", {}).get("isRunning"))
+        return bool(self.call("SLAMLocalizationService", "SLAMGetCurrentLocalizationState", {}, timeout=3).get("isRunning"))
 
     # ------------------------------------------------------------ navigation
-    def navigate_to(self, map_id, x, y, yaw, confirmed=False):
-        """PlanningNaviToPose2D keeps the robot's planner and obstacle avoidance. Returns the task id."""
+    def navigate_to(self, map_id, x, y, yaw, confirmed=False, task_id=None):
+        """PlanningNaviToPose2D keeps the robot's planner and obstacle avoidance. Returns the task id.
+        The X2's navigation (vectorflux PncServiceModule) starts the task but never answers this call over HTTP:
+        "responseCurrentTask: disable rpc, send pnc task response msg directly" (robot log 2026-12-09 20:19:27).
+        So the console names the task itself and follows it with ActionGetState(task_id); a reply, if one comes, wins."""
+        tid = int(task_id or new_task_id())
         out = self.call("PncService", "PlanningNaviToPose2D", {
-            "task_id": 0, "map_id": int(map_id),
+            "task_id": tid, "map_id": int(map_id),
             "pose": {"position": {"x": round(float(x), 3), "y": round(float(y), 3)}, "angle": round(float(yaw), 4)},
-        }, confirmed=confirmed)
-        return str(out.get("task_id", "0"))
+        }, confirmed=confirmed, timeout=NAV_SEND_TIMEOUT, no_reply_ok=True)
+        got = str((out or {}).get("task_id") or "0")
+        return got if got != "0" else str(tid)
 
     def navigation_state(self, task_id="0"):
         out = self.call("PncService", "ActionGetState", {"task_id": int(task_id or 0)})

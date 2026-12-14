@@ -30,7 +30,7 @@ export function errorToast(e: unknown, fallbackTitle: string): ToastInput {
     return {
       title: fallbackTitle,
       reason: "The browser can't reach the console server on this PC (its window was closed, or it stopped).",
-      hint: "Start it again with Start-X2-Console.bat.",
+      hint: "Start it again with Start-AgiBot-Console.bat.",
       detail: msg,
     };
   return { title: fallbackTitle, reason: msg };

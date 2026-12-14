@@ -8,11 +8,14 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
 import { AppProvider } from "./context";
+import { D1Provider } from "./d1";
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <AppProvider>
-      <App />
+      <D1Provider>
+        <App />
+      </D1Provider>
     </AppProvider>
   </StrictMode>,
 );

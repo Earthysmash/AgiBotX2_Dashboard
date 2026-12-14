@@ -1,15 +1,21 @@
-import { Camera, Check, Copy, Radar } from "lucide-react";
-import { useState } from "react";
+import { Camera, Radar } from "lucide-react";
+import { useEffect } from "react";
+import { getJSON } from "../api";
+import { BridgeCommands, soc0Host } from "../components/BridgeCommands";
 import { Alert, Badge, Card, CardHeader, Empty, PageHeader, type Tone } from "../components/ui";
 import { useApp } from "../context";
 
-const BRIDGE_CMD = `source /opt/ros/humble/setup.bash
-source /agibot/data/home/agi/.aima/env/bashrc
-ros2 launch foxglove_bridge foxglove_bridge_launch.xml`;
+// with the robot's own message types (aimdk_msgs): joints, volume, speech and gestures work through the same bridge
 
 export function Sensors() {
   const { state } = useApp();
-  const [copied, setCopied] = useState(false);
+  // the console subscribes to the cameras only while this page is open (keeps the robot's network quiet otherwise)
+  useEffect(() => {
+    const watch = () => getJSON("/api/cameras/watch").catch(() => {});
+    watch();
+    const id = setInterval(watch, 3000);
+    return () => clearInterval(id);
+  }, []);
   if (!state) return <PageHeader title="Sensors" />;
   const b = state.bridge;
   const tone: Tone = b.status === "live" ? "success" : b.status === "off" ? "light" : b.status === "connecting" ? "primary" : "warning";
@@ -21,24 +27,12 @@ export function Sensors() {
       {b.status !== "live" && (
         <Alert variant="warning" title="Live cameras and LiDAR need a bridge on the robot" className="mb-6">
           <p>
-            The robot's HTTP API and MQTT do not carry them. AgiBot's documented way is <code className="rounded bg-white/60 px-1 dark:bg-white/10">foxglove_bridge</code> on PC2. Run it in an SSH session to{" "}
-            <code className="rounded bg-white/60 px-1 dark:bg-white/10">agi@10.0.1.41</code> (temporary - Ctrl+C stops it). This console connects within 15 s and only subscribes.
+            The robot's HTTP API and MQTT do not carry them. Start <code className="rounded bg-white/60 px-1 dark:bg-white/10">foxglove_bridge</code> on soc0 once after
+            the robot is switched on (here for {state?.link === "wifi" ? "the robot Wi-Fi" : "the LAN"}; the same bridge answers on both). This console connects within
+            15 s, only subscribes, and takes one still frame per camera per second.
           </p>
-          <div className="relative mt-3">
-            <pre className="overflow-x-auto rounded-lg bg-gray-900 p-4 pr-12 font-mono text-theme-xs leading-6 text-gray-100 dark:bg-gray-950">{BRIDGE_CMD}</pre>
-            <button
-              type="button"
-              title="Copy"
-              onClick={() => {
-                navigator.clipboard?.writeText(BRIDGE_CMD).then(() => {
-                  setCopied(true);
-                  setTimeout(() => setCopied(false), 1500);
-                });
-              }}
-              className="absolute right-2 top-2 flex h-8 w-8 items-center justify-center rounded-md bg-white/10 text-gray-300 hover:bg-white/20"
-            >
-              {copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
-            </button>
+          <div className="mt-3">
+            <BridgeCommands host={soc0Host(state?.link, null)} />
           </div>
         </Alert>
       )}

@@ -13,5 +13,9 @@ $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($sh))
 $out = Join-Path $OutDir ("output$Stage-" + ($Target -replace '[^\w.]', '_') + ".txt")
 Write-Host "READ-ONLY inspection$Stage of $Target - type the robot password when asked." -ForegroundColor Cyan
 ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new $Target "echo $b64 | base64 -d | bash" | Tee-Object -FilePath $out
-(Get-Content $out) | Set-Content $out -Encoding utf8
-Write-Host "Saved: $out" -ForegroundColor Green
+if (Test-Path $out) {
+    (Get-Content $out) | Set-Content $out -Encoding utf8
+    Write-Host "Saved: $out" -ForegroundColor Green
+} else {
+    Write-Host "Nothing saved: the SSH login did not complete (wrong password, or the password prompt timed out). Run it again." -ForegroundColor Yellow
+}

@@ -1,12 +1,12 @@
 import { Maximize2, Minus, Plus } from "lucide-react";
 import { useEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
-import { getJSON, mToPx, pxToM, type LiveOverlay, type MapMeta, type Pose, type Room, type Via } from "../api";
+import { getJSON, mToPx, pxToM, type Gap, type LiveOverlay, type MapMeta, type Pose, type Room, type Via, type Wall } from "../api";
 import { useApp } from "../context";
 import { cx } from "../util";
 
 /** Where the operator pressed on the map; yaw is set by dragging (null = just a click). */
 export type PoseInput = { u: number; v: number; x: number; y: number; yaw: number | null };
-export type RoutePreview = { path: [number, number][]; via: Via[] } | null;
+export type RoutePreview = { path: [number, number][]; via: Via[]; narrow?: Gap | null } | null;
 
 type Props = {
   /** a saved map id, "live" for the robot's map while mapping, or null */
@@ -22,11 +22,18 @@ type Props = {
   maxH?: string;
   empty?: ReactNode;
   footer?: (meta: MapMeta) => ReactNode;
+  /** LiDAR scan (level body frame, metres) drawn as red dots at a pose: the robot's estimate or the operator's */
+  scan?: { x: number; y: number; yaw: number; points: [number, number][]; manual?: boolean } | null;
+  /** virtual walls to draw; left out = this saved map's walls are fetched */
+  walls?: Wall[];
+  /** drawing a virtual wall: its corners so far (metres). A click adds a corner (onAdd), a straight line follows the
+   *  mouse from the last one; Shift keeps it to 15° steps. */
+  draw?: { points: [number, number][]; onAdd: (x: number, y: number) => void } | null;
 };
 
 export const COLORS = {
   room: "#EE46BC", target: "#F79009", robot: "#465FFF", path: "#FD853A", points: "#F04438", origin: "#12B76A",
-  route: "#0BA5EC", estimate: "#465FFF",
+  route: "#0BA5EC", estimate: "#465FFF", scan: "#E11D48", manual: "#F79009", gap: "#D92D20", wall: "#B42318",
 };
 
 function Arrow({ u, v, yaw, len, color, width }: { u: number; v: number; yaw: number; len: number; color: string; width: number }) {
@@ -44,7 +51,7 @@ function Arrow({ u, v, yaw, len, color, width }: { u: number; v: number; yaw: nu
 }
 
 /** Robot map (saved or live) with waypoints, robot pose, routes and path. Press-and-drag gives a pose with heading. */
-export function MapView({ source, rooms = [], target, picking = false, onPose, pending, preview, maxH = "62vh", empty, footer }: Props) {
+export function MapView({ source, rooms = [], target, picking = false, onPose, pending, preview, maxH = "62vh", empty, footer, scan, walls, draw }: Props) {
   const { state, dark } = useApp();
   const theme = dark ? "dark" : "light";
   const [meta, setMeta] = useState<MapMeta | null>(null);
@@ -55,10 +62,41 @@ export function MapView({ source, rooms = [], target, picking = false, onPose, p
   const [retry, setRetry] = useState(0);
   const [drag, setDrag] = useState<{ u: number; v: number; yaw: number | null; cx: number; cy: number } | null>(null);
   const img = useRef<HTMLImageElement>(null);
+  const press = useRef<{ cx: number; cy: number } | null>(null);       // drawing: where the button went down
+  const [hover, setHover] = useState<{ u: number; v: number } | null>(null);   // drawing: the mouse, for the live line
+  const [ownWalls, setOwnWalls] = useState<Wall[]>([]);
   const rtAt = state?.realtime?.at ?? 0;
   const hasRealtime = !!state?.realtime;
+  // the map fills the card: measure the space it has (the image itself is only a few hundred pixels)
+  const [frame, setFrame] = useState<HTMLDivElement | null>(null);
+  const [frameW, setFrameW] = useState(0);
+  useEffect(() => {
+    if (!frame) return;
+    const ro = new ResizeObserver(() => setFrameW(frame.clientWidth));
+    ro.observe(frame);
+    setFrameW(frame.clientWidth);
+    return () => ro.disconnect();
+  }, [frame]);
 
   useEffect(() => setZoom(1), [source]);
+  // this map's virtual walls, unless the page passes them (it does while editing)
+  useEffect(() => {
+    if (walls !== undefined || !source || source === "live") {
+      setOwnWalls([]);
+      return;
+    }
+    let gone = false;
+    const load = () => getJSON<{ walls: Wall[] }>(`/api/walls?map_id=${source}`).then((d) => !gone && setOwnWalls(d.walls ?? [])).catch(() => {});
+    load();
+    const t = setInterval(load, 10000);
+    return () => {
+      gone = true;
+      clearInterval(t);
+    };
+  }, [source, walls === undefined]);
+  useEffect(() => {
+    if (!draw) setHover(null);
+  }, [draw]);
   useEffect(() => {
     if (!source || source === "live") {
       setMeta(null);
@@ -66,7 +104,7 @@ export function MapView({ source, rooms = [], target, picking = false, onPose, p
     }
     let gone = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    getJSON<MapMeta>(`/api/maps/${source}/meta`)
+    getJSON<MapMeta>(`/api/maps/${source}/meta?fit=1`)
       .then((m) => {
         if (gone) return;
         setMeta(m);
@@ -94,7 +132,7 @@ export function MapView({ source, rooms = [], target, picking = false, onPose, p
 
   const isLive = source === "live";
   const m: MapMeta | null = isLive ? (live?.live ? live.meta ?? null : null) : meta;
-  const src = !m ? "" : isLive ? `/api/live/image?theme=${theme}&t=${Math.round(rtAt)}` : `/api/maps/${source}/image?theme=${theme}`;
+  const src = !m ? "" : isLive ? `/api/live/image?theme=${theme}&t=${Math.round(rtAt)}` : `/api/maps/${source}/image?theme=${theme}&fit=1`;
 
   if (!source || (isLive && !m)) {
     return <div className="map-canvas flex min-h-[260px] items-center justify-center rounded-xl">{empty}</div>;
@@ -124,6 +162,12 @@ export function MapView({ source, rooms = [], target, picking = false, onPose, p
   const est = onWorking && !robot && state?.pose ? state.pose : null;
   const job = onWorking && state?.job && !state.job.ended ? state.job : null;
   const jobLeg = job?.leg && job.leg.via.length ? job.leg : null;
+  const failed = onWorking && state?.job?.ended && state.job.state === "failed" ? state.job : null;
+  // gaps narrower than the robot: on the previewed route, on the leg being walked, where a failed trip got stuck
+  const gaps = [preview?.narrow, jobLeg?.narrow, failed?.blocked_at].filter((g, i, all): g is Gap =>
+    !!g && all.findIndex((o) => o && Math.hypot(o.x - g.x, o.y - g.y) < 0.3) === i);
+  const wallList = walls ?? ownWalls;
+  const wallHit = failed?.wall_hit ?? null;
 
   const s = Math.max(m.w, m.h) / 600;
   const r = 5 * s;
@@ -140,7 +184,19 @@ export function MapView({ source, rooms = [], target, picking = false, onPose, p
     const b = e.currentTarget.getBoundingClientRect();
     return { u: ((e.clientX - b.left) / b.width) * m.w, v: ((e.clientY - b.top) / b.height) * m.h };
   };
+  // drawing: snap the point to 15° steps from the last corner while Shift is held
+  const snap = (p: { u: number; v: number }, shift: boolean) => {
+    const last = draw?.points.length ? px(...draw.points[draw.points.length - 1]) : null;
+    if (!shift || !last) return p;
+    const d = Math.hypot(p.u - last[0], p.v - last[1]);
+    const a = Math.round(Math.atan2(p.v - last[1], p.u - last[0]) / (Math.PI / 12)) * (Math.PI / 12);
+    return { u: last[0] + Math.cos(a) * d, v: last[1] + Math.sin(a) * d };
+  };
   const down = (e: PointerEvent<HTMLImageElement>) => {
+    if (draw) {
+      if (e.button === 0) press.current = { cx: e.clientX, cy: e.clientY };
+      return;
+    }
     if (!picking || !onPose || e.button !== 0) return;
     e.preventDefault();
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -148,12 +204,25 @@ export function MapView({ source, rooms = [], target, picking = false, onPose, p
     setDrag({ ...p, yaw: null, cx: e.clientX, cy: e.clientY });
   };
   const move = (e: PointerEvent<HTMLImageElement>) => {
+    if (draw) {
+      setHover(snap(toMap(e), e.shiftKey));
+      return;
+    }
     if (!drag) return;
     if (Math.hypot(e.clientX - drag.cx, e.clientY - drag.cy) < 8) return setDrag({ ...drag, yaw: null });
     const p = toMap(e);
     setDrag({ ...drag, yaw: Math.atan2(-(p.v - drag.v), p.u - drag.u) });
   };
-  const up = () => {
+  const up = (e: PointerEvent<HTMLImageElement>) => {
+    if (draw) {
+      const p0 = press.current;
+      press.current = null;
+      if (!p0 || Math.hypot(e.clientX - p0.cx, e.clientY - p0.cy) > 6) return;      // a drag, not a click
+      const p = snap(toMap(e), e.shiftKey);
+      const [x, y] = pxToM(p.u, p.v, m);
+      draw.onAdd(Math.round(x * 1000) / 1000, Math.round(y * 1000) / 1000);
+      return;
+    }
     if (!drag || !onPose) return;
     const [x, y] = pxToM(drag.u, drag.v, m);
     onPose({ u: drag.u, v: drag.v, x, y, yaw: drag.yaw });
@@ -161,10 +230,12 @@ export function MapView({ source, rooms = [], target, picking = false, onPose, p
   };
   const ghost = drag ?? pending ?? null;
 
-  const zoomed = zoom > 1 && baseW > 0;
+  const maxHpx = maxH.endsWith("vh") ? (parseFloat(maxH) * window.innerHeight) / 100 : parseFloat(maxH) || 500;
+  const fitW = frameW > 0 ? Math.max(120, Math.min(frameW - 24, maxHpx * (m.w / m.h))) : 0;   // p-3 = 12 px each side
+  const zoomed = zoom > 1 && (fitW > 0 || baseW > 0);
   return (
     <div>
-      <div className="map-canvas relative overflow-auto rounded-xl custom-scrollbar" style={{ maxHeight: `calc(${maxH} + 24px)` }}>
+      <div ref={setFrame} className="map-canvas relative overflow-auto rounded-xl custom-scrollbar" style={{ maxHeight: `calc(${maxH} + 24px)` }}>
         <div className={cx("flex p-3", zoomed ? "w-max" : "justify-center")}>
           <div className="relative inline-block shrink-0">
             <img
@@ -177,8 +248,15 @@ export function MapView({ source, rooms = [], target, picking = false, onPose, p
               onPointerMove={move}
               onPointerUp={up}
               onPointerCancel={() => setDrag(null)}
-              className={cx("block h-auto touch-none select-none rounded-md", picking && "cursor-crosshair")}
-              style={zoomed ? { width: baseW * zoom, maxWidth: "none" } : { maxHeight: maxH, maxWidth: "100%" }}
+              onPointerLeave={() => setHover(null)}
+              className={cx("block h-auto touch-none select-none rounded-md", (picking || draw) && "cursor-crosshair")}
+              style={
+                zoomed
+                  ? { width: (fitW || baseW) * zoom, maxWidth: "none" }
+                  : fitW
+                    ? { width: fitW, maxWidth: "none" }
+                    : { maxHeight: maxH, maxWidth: "100%" }
+              }
             />
             <svg className="pointer-events-none absolute inset-0 h-full w-full" viewBox={`0 0 ${m.w} ${m.h}`} preserveAspectRatio="none">
               {isLive && live?.path && live.path.length > 1 && (
@@ -200,6 +278,68 @@ export function MapView({ source, rooms = [], target, picking = false, onPose, p
                   return <circle key={`${k}-${i}`} cx={u} cy={v} r={r * (current ? 1.3 : 0.9)} fill={current ? COLORS.route : "white"} stroke={COLORS.route} strokeWidth={sw} />;
                 }),
               )}
+
+              {/* virtual walls (kept on this PC) */}
+              {wallList.map((w) => {
+                const pts = w.points.map(([x, y]) => px(x, y));
+                const line = pts.map(([u, v]) => `${u.toFixed(1)},${v.toFixed(1)}`).join(" ");
+                return (
+                  <g key={`wall-${w.id}`}>
+                    <polyline points={line} fill="none" stroke={COLORS.wall} strokeWidth={sw * 4} strokeLinecap="round" strokeLinejoin="round" opacity={0.16} />
+                    <polyline points={line} fill="none" stroke={COLORS.wall} strokeWidth={sw * 1.4} strokeLinecap="round" strokeLinejoin="round" />
+                    <text x={pts[0][0] + r * 1.4} y={pts[0][1] - r * 1.4} fontSize={fs * 0.9} fontWeight={600} fill={COLORS.wall} stroke={dark ? "#0C111D" : "white"} strokeWidth={sw * 1.1} paintOrder="stroke" fontFamily="Outfit, sans-serif">
+                      {w.name}
+                    </text>
+                  </g>
+                );
+              })}
+              {/* the wall being drawn: its corners, and a straight line from the last corner to the mouse */}
+              {draw && draw.points.length > 0 && (() => {
+                const pts = draw.points.map(([x, y]) => px(x, y));
+                const last = pts[pts.length - 1];
+                const lenM = hover ? Math.hypot(hover.u - last[0], hover.v - last[1]) / m.res : 0;
+                return (
+                  <g>
+                    {pts.length > 1 && (
+                      <polyline points={pts.map(([u, v]) => `${u.toFixed(1)},${v.toFixed(1)}`).join(" ")} fill="none" stroke={COLORS.manual} strokeWidth={sw * 1.4} strokeLinecap="round" strokeLinejoin="round" />
+                    )}
+                    {hover && <line x1={last[0]} y1={last[1]} x2={hover.u} y2={hover.v} stroke={COLORS.manual} strokeWidth={sw * 1.2} strokeDasharray={`${sw * 2.5} ${sw * 1.5}`} />}
+                    {pts.map(([u, v], i) => <circle key={i} cx={u} cy={v} r={r * 0.9} fill="white" stroke={COLORS.manual} strokeWidth={sw} />)}
+                    {hover && (
+                      <text x={hover.u + r * 1.6} y={hover.v - r * 1.2} fontSize={fs * 0.9} fontWeight={600} fill={COLORS.manual} stroke={dark ? "#0C111D" : "white"} strokeWidth={sw * 1.1} paintOrder="stroke" fontFamily="Outfit, sans-serif">
+                        {`${lenM.toFixed(2)} m`}
+                      </text>
+                    )}
+                  </g>
+                );
+              })()}
+              {draw && hover && <circle cx={hover.u} cy={hover.v} r={r * 0.7} fill={COLORS.manual} opacity={0.8} />}
+              {/* where a trip was stopped at a virtual wall */}
+              {wallHit && (() => {
+                const [u, v] = px(wallHit.x, wallHit.y);
+                return (
+                  <g>
+                    <circle cx={u} cy={v} r={r * 3.4} fill={COLORS.wall} opacity={0.14} />
+                    <circle cx={u} cy={v} r={r * 2.2} fill="none" stroke={COLORS.wall} strokeWidth={sw * 1.3} />
+                    <text x={u + r * 3} y={v + r * 4.4} fontSize={fs} fontWeight={600} fill={COLORS.wall} stroke={dark ? "#0C111D" : "white"} strokeWidth={sw * 1.2} paintOrder="stroke" fontFamily="Outfit, sans-serif">
+                      {`stopped: ${wallHit.name}`}
+                    </text>
+                  </g>
+                );
+              })()}
+
+              {gaps.map((g) => {
+                const [u, v] = px(g.x, g.y);
+                return (
+                  <g key={`gap-${g.x}-${g.y}`}>
+                    <circle cx={u} cy={v} r={r * 3.4} fill={COLORS.gap} opacity={0.14} />
+                    <circle cx={u} cy={v} r={r * 2.2} fill="none" stroke={COLORS.gap} strokeWidth={sw * 1.3} />
+                    <text x={u + r * 3} y={v + r * 4.4} fontSize={fs} fontWeight={600} fill={COLORS.gap} stroke={dark ? "#0C111D" : "white"} strokeWidth={sw * 1.2} paintOrder="stroke" fontFamily="Outfit, sans-serif">
+                      {`gap ${g.width.toFixed(2)} m`}
+                    </text>
+                  </g>
+                );
+              })}
 
               {rooms.map((room) => {
                 const [u, v] = px(room.x, room.y);
@@ -224,7 +364,14 @@ export function MapView({ source, rooms = [], target, picking = false, onPose, p
                     <g opacity={0.95}>
                       <circle cx={u} cy={v} r={r * 3} fill={COLORS.estimate} opacity={0.1} />
                       <Arrow u={u} v={v} yaw={est.yaw} len={r * 4} color={COLORS.estimate} width={sw * 1.3} />
-                      <circle cx={u} cy={v} r={r * 1.4} fill="white" stroke={COLORS.estimate} strokeWidth={sw * 1.3} strokeDasharray={`${sw * 1.5} ${sw}`} />
+                      {est.source?.startsWith("robot") ? (
+                        <circle cx={u} cy={v} r={r * 1.5} fill={COLORS.robot} stroke="white" strokeWidth={sw} />
+                      ) : (
+                        <circle cx={u} cy={v} r={r * 1.4} fill="white" stroke={COLORS.estimate} strokeWidth={sw * 1.3} strokeDasharray={`${sw * 1.5} ${sw}`} />
+                      )}
+                      <text x={u + r * 2.2} y={v + r * 3.4} fontSize={fs} fontWeight={700} fill={COLORS.robot} stroke={dark ? "#0C111D" : "white"} strokeWidth={sw * 1.2} paintOrder="stroke" fontFamily="Outfit, sans-serif">
+                        Robot
+                      </text>
                     </g>
                   );
                 })()}
@@ -235,6 +382,24 @@ export function MapView({ source, rooms = [], target, picking = false, onPose, p
                   <circle cx={robot[0]} cy={robot[1]} r={r * 1.5} fill={COLORS.robot} stroke="white" strokeWidth={sw} />
                 </g>
               )}
+              {scan &&
+                (() => {
+                  const c = Math.cos(scan.yaw);
+                  const sn = Math.sin(scan.yaw);
+                  const [pu, pv] = px(scan.x, scan.y);
+                  const mark = scan.manual ? COLORS.manual : COLORS.estimate;
+                  return (
+                    <g>
+                      {scan.points.map(([bx, by], i) => {
+                        const [u, v] = px(scan.x + c * bx - sn * by, scan.y + sn * bx + c * by);
+                        return <circle key={i} cx={u} cy={v} r={sw * 0.9} fill={COLORS.scan} opacity={0.85} />;
+                      })}
+                      <circle cx={pu} cy={pv} r={r * 2.6} fill={mark} opacity={0.15} />
+                      <Arrow u={pu} v={pv} yaw={scan.yaw} len={r * 4.2} color={mark} width={sw * 1.4} />
+                      <circle cx={pu} cy={pv} r={r * 1.3} fill={mark} stroke="white" strokeWidth={sw} />
+                    </g>
+                  );
+                })()}
               {ghost && (
                 <g>
                   <circle cx={ghost.u} cy={ghost.v} r={r * 1.8} fill="none" stroke={COLORS.target} strokeWidth={sw} strokeDasharray={`${sw * 2}`} />
@@ -244,6 +409,11 @@ export function MapView({ source, rooms = [], target, picking = false, onPose, p
             </svg>
           </div>
         </div>
+        {m.saved && (
+          <span className="pointer-events-none absolute left-3 top-3 rounded-full bg-gray-900/80 px-3 py-1 text-theme-xs font-medium text-white">
+            Copy saved on this PC
+          </span>
+        )}
         <div className="absolute right-3 top-3 flex flex-col overflow-hidden rounded-lg border border-gray-200 bg-white shadow-theme-xs dark:border-gray-800 dark:bg-gray-900">
           <button type="button" title="Zoom in" className="flex h-8 w-8 items-center justify-center text-gray-500 hover:bg-gray-100 dark:text-gray-400 dark:hover:bg-white/5" onClick={() => setZoom((z) => Math.min(4, z * 1.5))}>
             <Plus className="h-4 w-4" />
@@ -263,6 +433,15 @@ export function MapView({ source, rooms = [], target, picking = false, onPose, p
           </div>
         )}
       </div>
+      {onWorking && (
+        <p className="mt-2 text-theme-xs text-gray-500 dark:text-gray-400">
+          {est
+            ? `Robot: x ${est.x.toFixed(2)} m · y ${est.y.toFixed(2)} m · facing ${Math.round((est.yaw * 180) / Math.PI)}° · ${
+                est.source?.startsWith("robot") ? "live from the robot" : est.source
+              }${state ? ` · ${Math.max(0, state.now - est.at).toFixed(1)} s ago` : ""}`
+            : "Robot position unknown - Relocalize (Mapping), or set it on the map (Navigation)."}
+        </p>
+      )}
       {footer?.(m)}
     </div>
   );
@@ -290,4 +469,6 @@ export const LEGEND = {
   path: { color: COLORS.path, label: "Path walked" },
   points: { color: COLORS.points, label: "Obstacles" },
   origin: { color: COLORS.origin, label: "Map origin", ring: true },
+  scan: { color: COLORS.scan, label: "LiDAR now" },
+  manual: { color: COLORS.manual, label: "Your alignment" },
 };

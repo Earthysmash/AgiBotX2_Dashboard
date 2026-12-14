@@ -1,10 +1,16 @@
 // Shared operator actions: guide a visitor to a waypoint, run a tour, and the data hooks they need.
 import { useCallback, useEffect, useState } from "react";
-import { deg, getJSON, type Plan, type Room, type Route } from "./api";
+import { deg, getJSON, type Plan, type Room, type Route, type RouteCheck, type Wall } from "./api";
+import type { RoutePreview } from "./components/MapView";
 import { errorToast, useApp, type ToastInput, type ToastKind } from "./context";
 
 const SPEED = "The robot avoids obstacles on the way. Speed is set by the robot: max 0.5 m/s forward (overall limit 0.8 m/s).";
 const CLEAR = "Make sure the path is clear. STOP NAVIGATION is in the top bar.";
+
+/** Virtual walls of a map (stored on this PC); refreshed every 5 s and whenever `bump` changes. */
+export function useWalls(mapId: string | null | undefined, bump = 0) {
+  return useList<Wall>(mapId ? `/api/walls?map_id=${mapId}` : null, "walls", bump);
+}
 
 /** Waypoints of a map (stored on this PC); refreshed every 5 s and whenever `bump` changes. */
 export function useRooms(mapId: string | null | undefined, bump = 0) {
@@ -45,19 +51,37 @@ export function startLabel(source: string) {
   return source;
 }
 
-/** Describe how the console will route to a waypoint; null = do not go (a message was shown). */
-async function routeLine(name: string, planner: string, poseKnown: boolean, notify: (k: ToastKind, t: ToastInput) => void) {
-  if (planner !== "console") return "The robot plans the route itself (Settings → Planner).";
+/** Describe how the console will route to a waypoint (text, plus a warning if the start is too tight or the way
+ *  squeezes through a gap narrower than the robot); null = do not go (a message was shown). */
+async function routeLine(name: string, planner: string, poseKnown: boolean, notify: (k: ToastKind, t: ToastInput) => void,
+  onPlan?: (p: RoutePreview) => void): Promise<{ text: string; warning?: string } | null> {
+  if (planner !== "console") {
+    // the robot plans: the console only checks the map has a way the robot fits through (and marks the gap if not)
+    const c = await getJSON<RouteCheck>(`/api/route-check?to=${encodeURIComponent(name)}`).catch(() => null);
+    if (c?.walled) {
+      notify("error", { title: `Can't go to ${name}`, reason: c.warning ?? "It is behind a virtual wall.", hint: "Move the waypoint, or change the virtual walls (Navigation → Virtual wall)." });
+      return null;
+    }
+    if (c?.narrow) onPlan?.({ path: [], via: [], narrow: c.narrow });
+    const wallNote = c?.walls
+      ? `This map has ${c.walls} virtual wall${c.walls === 1 ? "" : "s"}. The robot plans its own route and doesn't know them: the console stops the trip if the robot's route or position reaches one. Console plans route around them (Settings → Route planning).`
+      : "";
+    return { text: "The robot plans the route itself (Settings → Planner).", warning: [c?.warning, wallNote].filter(Boolean).join(" ") || undefined };
+  }
   try {
     const p = await getJSON<Plan>(`/api/plan?to=${encodeURIComponent(name)}`);
+    onPlan?.(p);
     const n = p.via.length - 1;
-    return `Route planned by the console: ${p.length?.toFixed(1)} m, ${n} via-point${n === 1 ? "" : "s"}, starting from ${startLabel(p.start.source)}.`;
+    return {
+      text: `Route planned by the console: ${p.length?.toFixed(1)} m, ${n} via-point${n === 1 ? "" : "s"}, starting from ${startLabel(p.start.source)}.`,
+      warning: p.warning,
+    };
   } catch (e) {
     if (poseKnown) {
       notify("error", errorToast(e, `No route to ${name}`));
       return null;
     }
-    return "Robot position unknown, so the robot plans the route itself. Set the robot position (Navigation) to use the console route.";
+    return { text: "Robot position unknown, so the robot plans the route itself. Set the robot position (Navigation) to use the console route." };
   }
 }
 
@@ -69,7 +93,8 @@ function notReady(failing: string[]): ToastInput {
   };
 }
 
-export function useGuide() {
+/** Go to a waypoint. onPlan shows the console's planned route on the map while the operator confirms. */
+export function useGuide(onPlan?: (p: RoutePreview) => void) {
   const { state, confirm, run, notify } = useApp();
   return useCallback(
     async (room: Room) => {
@@ -78,17 +103,25 @@ export function useGuide() {
         notify("warning", notReady(state.readiness.filter((r) => !r.ok).map((r) => r.text)));
         return;
       }
-      const route = await routeLine(room.name, state.planner, !!state.pose, notify);
+      const route = await routeLine(room.name, state.planner, !!state.pose, notify, onPlan);
       if (route === null) return;
       const ok = await confirm({
         title: `Guide the visitor to "${room.name}"?`,
-        lines: [`The robot walks to ${room.x.toFixed(2)} m, ${room.y.toFixed(2)} m on ${state.working.name} and turns to ${deg(room.yaw ?? 0)}°.`, route, SPEED, CLEAR],
+        lines: [
+          `The robot walks to ${room.x.toFixed(2)} m, ${room.y.toFixed(2)} m on ${state.working.name} and turns to ${deg(room.yaw ?? 0)}°.`,
+          route.text,
+          ...(route.warning ? [`⚠ ${route.warning}`] : []),
+          "Obstacles: the robot's own controller avoids them with its LiDAR and cameras on every leg; the console only gives the via-points.",
+          SPEED,
+          CLEAR,
+        ],
         ok: "Go",
         danger: true,
       });
+      onPlan?.(null);
       if (ok) await run("navigate", { room: room.name });
     },
-    [state, confirm, run, notify],
+    [state, confirm, run, notify, onPlan],
   );
 }
 
@@ -107,7 +140,8 @@ export function useTour() {
         title: `Start the tour "${route.name}"?`,
         lines: [
           `Stops in order: ${route.stops.map((s) => s.waypoint + (s.dwell ? ` (wait ${s.dwell} s)` : "")).join(" → ")}.`,
-          `First leg - ${first}`,
+          `First leg - ${first.text}`,
+          ...(first.warning ? [`⚠ ${first.warning}`] : []),
           "Each next leg is planned when the robot arrives.",
           SPEED,
           CLEAR,

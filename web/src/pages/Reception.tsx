@@ -2,7 +2,8 @@ import { Footprints, MapPin, Pause, Play, Square, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { deg, send, type Room } from "../api";
 import { useGuide, useRooms } from "../actions";
-import { LEGEND, Legend, MapView, type PoseInput } from "../components/MapView";
+import { LEGEND, Legend, MapView, type PoseInput, type RoutePreview } from "../components/MapView";
+import { useRelocAssist } from "./RelocAssist";
 import { PoseModal } from "../components/PoseForm";
 import { Badge, Button, Card, CardHeader, Checklist, Empty, IconButton, PageHeader, Toggle } from "../components/ui";
 import { errorToast, useApp } from "../context";
@@ -13,9 +14,12 @@ export function Reception() {
   const [adding, setAdding] = useState(false);
   const [input, setInput] = useState<PoseInput | null>(null);
   const [bump, setBump] = useState(0);
-  const working = state?.working.id ?? null;
+  const working = state?.working.id ?? state?.last_working ?? null;
   const rooms = useRooms(working, bump);
-  const guide = useGuide();
+  const [preview, setPreview] = useState<RoutePreview>(null);
+  const guide = useGuide(setPreview);
+  // live LiDAR around the robot (red dots) while it walks, and while a route is being confirmed
+  const lidar = useRelocAssist(!!preview || !!(state?.job && !state.job.ended));
   if (!state) return <PageHeader title="Reception" />;
 
   const trip = state.trip;
@@ -56,7 +60,12 @@ export function Reception() {
                   </p>
                 </div>
               </div>
-              {state.job?.ended && state.job.message && <p className="mt-3 text-sm text-gray-600 dark:text-gray-400">{state.job.message}</p>}
+              {state.job?.ended && state.job.message && (
+                <p className={cx("mt-3 text-sm", state.job.state === "failed" ? "font-medium text-error-600 dark:text-error-500" : "text-gray-600 dark:text-gray-400")}>{state.job.message}</p>
+              )}
+              {state.job?.ended && state.job.state === "failed" && state.job.reason && (
+                <p className="mt-1 text-theme-sm text-gray-600 dark:text-gray-400">{state.job.reason}</p>
+              )}
               {(job || active) && (
                 <div className="mt-5 flex flex-wrap gap-3">
                   {(job ? job.state !== "paused" : active?.state === "RUNNING") && (
@@ -93,6 +102,8 @@ export function Reception() {
               source={working}
               rooms={rooms}
               target={goal}
+              preview={preview}
+              scan={lidar.overlay && !lidar.manual ? lidar.overlay : null}
               picking={adding}
               onPose={setInput}
               pending={input ? { u: input.u, v: input.v, yaw: input.yaw } : null}

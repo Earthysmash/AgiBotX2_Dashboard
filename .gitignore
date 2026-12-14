@@ -18,3 +18,11 @@ tools/robot-inspect/output/
 .idea/
 Thumbs.db
 desktop.ini
+
+# D1 EDU: AgiBot's SDK package (vendor material), camera captures, model weights, internal demo plan
+d1/.sdk-cache-*
+d1/event_data/
+d1/survey_data/
+d1/models/
+d1/*.pt
+d1/CUSTOMER_DEMO_PLAN_TH.md

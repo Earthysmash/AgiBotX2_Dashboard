@@ -6,6 +6,7 @@ Protobuf is decoded generically (no .proto files). Hand/joint (kinematics) chann
 Field meanings below were inferred from live data on firmware v1.0.0.31.
 """
 import json
+import math
 import socket
 import struct
 import threading
@@ -116,6 +117,27 @@ def _as_list(v):
     return v if isinstance(v, list) else ([v] if v else [])
 
 
+def parse_current_pose(d):
+    """/loc_tele/current_pose (aimdk.protocol.PubCurrentPose, ~5 Hz): the robot's localized pose on its working map,
+    sent to the AgiBot app. Fields seen 2026-12-14: 2 = pose {1 position {x, y, z}, 2 orientation {x, y, z, w}},
+    3 = map pixel {1 {u, v}, 2 angle}. Zero values are left out by protobuf. Returns {x, y, yaw} or None."""
+    pose = d.get("2") if isinstance(d, dict) else None
+    if not isinstance(pose, dict):
+        return None
+    pos = pose.get("1") if isinstance(pose.get("1"), dict) else {}
+    ori = pose.get("2") if isinstance(pose.get("2"), dict) else {}
+    try:
+        x, y = float(pos.get("1", 0.0)), float(pos.get("2", 0.0))
+        qx, qy, qz, qw = (float(ori.get(k, 0.0)) for k in ("1", "2", "3", "4"))
+    except (TypeError, ValueError):
+        return None
+    n = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if not (math.isfinite(x) and math.isfinite(y)) or not 0.5 < n < 1.5:
+        return None
+    yaw = math.atan2(2 * (qw * qz + qx * qy), 1 - 2 * (qy * qy + qz * qz))
+    return {"x": x, "y": y, "yaw": yaw}
+
+
 def parse_realtime_map(d):
     """aimdk.protocol.Map2DRealtimeMapData -> dict (pixel coordinates of the PNG)."""
     info, pose = d.get("3") or {}, d.get("1") or {}
@@ -143,13 +165,16 @@ class LiveState:
         self.realtime_at = 0.0
         self.channels = {}
         self.last_at = 0.0
+        self.robot_pose = None        # {x, y, yaw, at} from /loc_tele/current_pose
+        self.loc_state = None         # /heartbeat/loc_state field 1 (2 while localized; meaning of others unknown)
 
     def snapshot(self):
         with self.lock:
             return {"status": self.status, "error": self.error, "mode": self.mode, "control": self.control,
                     "robot_state": self.robot_state, "battery": self.battery, "task": dict(self.task),
                     "build_progress": self.build_progress, "realtime": self.realtime, "realtime_at": self.realtime_at,
-                    "channels": dict(self.channels), "last_at": self.last_at}
+                    "channels": dict(self.channels), "last_at": self.last_at,
+                    "robot_pose": dict(self.robot_pose) if self.robot_pose else None, "loc_state": self.loc_state}
 
     def apply(self, channel, mtype, data):
         now = time.time()
@@ -170,6 +195,13 @@ class LiveState:
                     self.robot_state = data["1"]["7"]
             elif channel == "app_task_master_state" and isinstance(data.get("data"), dict):
                 self.task = data["data"]
+            elif channel == "/loc_tele/current_pose":
+                p = parse_current_pose(data)
+                if p:
+                    self.robot_pose = p | {"at": now}
+            elif channel == "/heartbeat/loc_state":
+                v = data.get("1", 0)
+                self.loc_state = int(v) if isinstance(v, (int, float)) else None
             elif channel == "/aima/mm/building_process":
                 self.build_progress = data.get("2", data.get("1"))
             elif "Map2DRealtimeMapData" in mtype:
@@ -215,12 +247,19 @@ def _read_packet(sock):
 
 
 class LiveClient:
-    """Background thread: anonymous MQTT subscribe to /channel/#, feeding LiveState. Never publishes."""
+    """Background thread: anonymous MQTT subscribe to /channel/#, feeding LiveState. Never publishes.
 
-    def __init__(self, state: LiveState, address: str):
-        host, port = address.rsplit(":", 1)
-        self.state, self.host, self.port = state, host, int(port)
+    address is "IP:PORT" or a function returning it: then a changed address (Settings: LAN cable <-> robot Wi-Fi)
+    is picked up within a second, without restarting the console."""
+
+    def __init__(self, state: LiveState, address):
+        self.state = state
+        self.address = address if callable(address) else (lambda: address)
         self.stop_flag = threading.Event()
+
+    def _hostport(self):
+        host, port = self.address().rsplit(":", 1)
+        return host, int(port)
 
     def start(self):
         threading.Thread(target=self._run, name="x2-mqtt", daemon=True).start()
@@ -232,16 +271,20 @@ class LiveClient:
     def _run(self):
         backoff = 2
         while not self.stop_flag.is_set():
+            addr = self.address()
             try:
                 self._session()
                 backoff = 2
             except Exception as exc:
-                self._set("offline", f"MQTT {self.host}:{self.port}: {exc.__class__.__name__}: {exc}")
-            self.stop_flag.wait(backoff)
-            backoff = min(backoff * 2, 30)
+                self._set("offline", f"MQTT {addr}: {exc.__class__.__name__}: {exc}")
+            end = time.time() + backoff                     # wait before retrying - at once if the address changed
+            while time.time() < end and not self.stop_flag.is_set() and self.address() == addr:
+                self.stop_flag.wait(0.5)
+            backoff = 2 if self.address() != addr else min(backoff * 2, 30)
 
     def _session(self):
-        sock = socket.create_connection((self.host, self.port), timeout=5)
+        addr = self.address()
+        sock = socket.create_connection(self._hostport(), timeout=5)
         try:
             body = _enc_str("MQTT") + bytes([4, 0x02]) + struct.pack("!H", 30) + _enc_str(f"x2-console-ro-{int(time.time())}")
             sock.sendall(bytes([0x10]) + _enc_len(len(body)) + body)          # CONNECT (anonymous, clean session)
@@ -254,6 +297,8 @@ class LiveClient:
             sock.settimeout(1.0)
             last_ping = time.time()
             while not self.stop_flag.is_set():
+                if self.address() != addr:                                    # Settings changed the address
+                    return
                 if time.time() - last_ping > 20:
                     sock.sendall(bytes([0xC0, 0]))                            # PINGREQ keep-alive
                     last_ping = time.time()

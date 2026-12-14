@@ -1,7 +1,7 @@
-import { ArrowDown, ArrowUp, Crosshair, Footprints, MapPin, Pause, Pencil, Play, Plus, Route as RouteIcon, Square, Trash2, X } from "lucide-react";
-import { useState } from "react";
-import { deg, getJSON, send, type Plan, type Room } from "../api";
-import { startLabel, useGuide, useRooms, useRoutes, useTour } from "../actions";
+import { ArrowDown, ArrowUp, Crosshair, Footprints, MapPin, Pause, Pencil, Play, Plus, Route as RouteIcon, Spline, Square, Trash2, Undo2, X } from "lucide-react";
+import { useEffect, useState } from "react";
+import { deg, getJSON, send, type Plan, type Room, type Wall } from "../api";
+import { startLabel, useGuide, useRooms, useRoutes, useTour, useWalls } from "../actions";
 import { LEGEND, Legend, MapView, type PoseInput } from "../components/MapView";
 import { Modal } from "../components/Overlays";
 import { PoseModal } from "../components/PoseForm";
@@ -9,7 +9,9 @@ import { Badge, Button, Card, CardHeader, Empty, IconButton, Input, Label, PageH
 import { errorToast, useApp } from "../context";
 import { cx, fmtSecs } from "../util";
 
-type Mode = "view" | "waypoint" | "pose";
+type Mode = "view" | "waypoint" | "pose" | "wall";
+
+const wallLength = (pts: [number, number][]) => pts.slice(1).reduce((s, p, i) => s + Math.hypot(p[0] - pts[i][0], p[1] - pts[i][1]), 0);
 
 const JOB_TONE: Record<string, Tone> = {
   planning: "primary", running: "primary", paused: "warning", dwell: "info", done: "success", failed: "error", cancelled: "light",
@@ -27,7 +29,7 @@ function HeadingArrow({ yaw }: { yaw: number }) {
 
 export function Navigation() {
   const { state, confirm, run, notify, refresh } = useApp();
-  const working = state?.working.id ?? null;
+  const working = state?.working.id ?? state?.last_working ?? null;
   const [bump, setBump] = useState(0);
   const rooms = useRooms(working, bump);
   const routes = useRoutes(working, bump);
@@ -38,6 +40,42 @@ export function Navigation() {
   const [edit, setEdit] = useState<Room | null>(null);
   const [preview, setPreview] = useState<Plan | null>(null);
   const [tour, setTour] = useState<{ old: string | null; name: string; stops: { waypoint: string; dwell: number }[] } | null>(null);
+  const walls = useWalls(working, bump);
+  const [draft, setDraft] = useState<[number, number][]>([]);       // the virtual wall being drawn (metres)
+  const [renaming, setRenaming] = useState<{ wall: Wall; name: string } | null>(null);
+
+  const saveWall = async () => {
+    if (draft.length < 2 || !working) return;
+    try {
+      const r = await send("POST", "/api/walls", { map_id: working, points: draft });
+      notify("success", { title: r.message, reason: "Routes the console plans won't cross it; a trip is stopped where the robot would go through it." });
+      setDraft([]);
+      setBump((b) => b + 1);
+    } catch (e) {
+      notify("error", errorToast(e, "Couldn't save the virtual wall"));
+    }
+  };
+
+  // drawing keys: Enter saves the wall, Backspace takes the last corner back, Esc drops the wall (or leaves the mode)
+  useEffect(() => {
+    if (mode !== "wall" || renaming) return;
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+      if (e.key === "Enter" && draft.length >= 2) {
+        e.preventDefault();
+        void saveWall();
+      } else if (e.key === "Backspace" && draft.length) {
+        e.preventDefault();
+        setDraft((d) => d.slice(0, -1));
+      } else if (e.key === "Escape") {
+        if (draft.length) setDraft([]);
+        else setMode("view");
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
   if (!state) return <PageHeader title="Navigation" />;
 
   const job = state.job;
@@ -83,6 +121,11 @@ export function Navigation() {
       ok: "Relocalize",
     });
     if (ok && (await run("relocalize-at", { x, y, yaw_deg: yawDeg }))) setInput(null);
+  };
+
+  const delWall = async (w: Wall) => {
+    if (await confirm({ title: `Delete ${w.name}?`, lines: ["Only removes it from this PC. Routes and trips stop avoiding it at once."], ok: "Delete", danger: true }))
+      await call(() => send("DELETE", `/api/walls?map_id=${working}&id=${w.id}`));
   };
 
   const saveTour = async () => {
@@ -160,7 +203,18 @@ export function Navigation() {
               <p className="mt-4 text-theme-xs text-gray-500 dark:text-gray-400">
                 {fmtSecs(job.elapsed)} {job.leg?.length ? `· leg ${job.leg.length.toFixed(1)} m` : ""} {job.leg?.note ? `· ${job.leg.note}` : ""}
               </p>
-              {job.message && <p className={cx("mt-2 text-sm", job.state === "failed" ? "text-error-600 dark:text-error-500" : "text-gray-600 dark:text-gray-400")}>{job.message}</p>}
+              {job.message && <p className={cx("mt-2 text-sm", job.state === "failed" ? "font-medium text-error-600 dark:text-error-500" : "text-gray-600 dark:text-gray-400")}>{job.message}</p>}
+              {job.state === "failed" && (job.reason || job.hint) && (
+                <div className="mt-3 rounded-lg border border-error-100 bg-error-50 p-3 text-theme-sm dark:border-error-500/30 dark:bg-error-500/10">
+                  {job.reason && <p className="text-error-700 dark:text-error-400">{job.reason}</p>}
+                  {job.hint && (
+                    <p className="mt-2 text-gray-700 dark:text-gray-300">
+                      <span className="font-medium">What to do: </span>
+                      {job.hint}
+                    </p>
+                  )}
+                </div>
+              )}
               {active && (
                 <div className="mt-5 flex flex-wrap gap-3">
                   {active.state !== "paused" ? (
@@ -223,25 +277,69 @@ export function Navigation() {
               </ul>
             )}
           </Card>
+
+          <Card className="p-5 sm:p-6">
+            <CardHeader
+              title="Virtual walls"
+              subtitle="Lines routes and trips don't cross · saved on this PC per map"
+              right={
+                <Button size="sm" variant="outline" disabled={!working} onClick={() => setMode("wall")}>
+                  <Spline className="h-4 w-4" /> Draw
+                </Button>
+              }
+            />
+            {walls.length === 0 ? (
+              <p className="text-sm text-gray-500 dark:text-gray-400">{working ? "No virtual walls yet. Choose “Virtual wall” on the map and click to draw one." : "Set a working map first."}</p>
+            ) : (
+              <ul className="divide-y divide-gray-100 dark:divide-gray-800">
+                {walls.map((w) => (
+                  <li key={w.id} className="flex items-center gap-3 py-3">
+                    <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-error-50 text-error-600 dark:bg-error-500/15 dark:text-error-400">
+                      <Spline className="h-5 w-5" />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-theme-sm font-medium text-gray-800 dark:text-white/90">{w.name}</p>
+                      <p className="text-theme-xs text-gray-500 dark:text-gray-400">
+                        {wallLength(w.points).toFixed(1)} m · {w.points.length} points
+                      </p>
+                    </div>
+                    <IconButton title="Rename" onClick={() => setRenaming({ wall: w, name: w.name })}>
+                      <Pencil className="h-4 w-4" />
+                    </IconButton>
+                    <IconButton title="Delete" onClick={() => delWall(w)}>
+                      <Trash2 className="h-4 w-4" />
+                    </IconButton>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {walls.length > 0 && state.planner !== "console" && (
+              <p className="mt-3 text-theme-xs text-warning-600 dark:text-warning-500">
+                The robot plans its routes itself (Settings): it doesn't know these walls. The console stops a trip when the robot's route or position reaches one; Console plans route around them.
+              </p>
+            )}
+          </Card>
         </div>
 
         <div className="col-span-12 xl:col-span-8">
           <Card className="p-5 sm:p-6">
             <CardHeader
               title="Map"
-              subtitle={working ? `${state.working.name} · ${rooms.length} waypoints${mode === "waypoint" ? " · adding a waypoint" : mode === "pose" ? " · setting the robot position" : ""}` : "Set a working map in Mapping first"}
+              subtitle={working ? `${state.working.name} · ${rooms.length} waypoints · ${walls.length} virtual wall${walls.length === 1 ? "" : "s"}${mode === "waypoint" ? " · adding a waypoint" : mode === "pose" ? " · setting the robot position" : mode === "wall" ? " · drawing a virtual wall" : ""}` : "Set a working map in Mapping first"}
               right={
-                <div className="w-full sm:w-[380px]">
+                <div className="w-full sm:w-[500px]">
                   <Segmented
                     value={mode}
                     onChange={(m) => {
                       setMode(m);
                       setInput(null);
+                      setDraft([]);
                     }}
                     options={[
                       { value: "view", label: "View" },
                       { value: "waypoint", label: "Add waypoint", disabled: !working },
                       { value: "pose", label: "Robot position", disabled: !working },
+                      { value: "wall", label: "Virtual wall", disabled: !working },
                     ]}
                   />
                 </div>
@@ -251,8 +349,10 @@ export function Navigation() {
               source={working}
               rooms={rooms}
               target={active?.stops[active.stop_i]?.name}
-              picking={mode !== "view"}
+              picking={mode === "waypoint" || mode === "pose"}
               onPose={setInput}
+              walls={walls}
+              draw={mode === "wall" ? { points: draft, onAdd: (x, y) => setDraft((d) => [...d, [x, y]]) } : null}
               pending={input ? { u: input.u, v: input.v, yaw: input.yaw } : null}
               preview={preview}
               maxH="68vh"
@@ -263,12 +363,33 @@ export function Navigation() {
               }
             />
             <Legend items={[LEGEND.robot, LEGEND.estimate, LEGEND.room, LEGEND.route, LEGEND.target]} />
+            {mode === "wall" && (
+              <div className="mt-4 flex flex-wrap items-center gap-3 rounded-xl bg-warning-50 px-4 py-3 text-sm dark:bg-warning-500/10">
+                <Spline className="h-4 w-4 shrink-0 text-warning-600" />
+                <span className="flex-1 text-gray-700 dark:text-gray-300">
+                  {draft.length === 0
+                    ? "Click on the map where the wall starts."
+                    : `${draft.length} point${draft.length === 1 ? "" : "s"} · ${wallLength(draft).toFixed(1)} m - click to add the next point, Enter to save.`}{" "}
+                  <span className="text-theme-xs text-gray-500 dark:text-gray-400">Backspace undoes a point · Esc cancels · hold Shift for 15° steps</span>
+                </span>
+                <Button size="sm" variant="ghost" disabled={!draft.length} onClick={() => setDraft((d) => d.slice(0, -1))}>
+                  <Undo2 className="h-4 w-4" /> Undo
+                </Button>
+                <Button size="sm" variant="outline" disabled={!draft.length} onClick={() => setDraft([])}>
+                  Cancel
+                </Button>
+                <Button size="sm" disabled={draft.length < 2} onClick={() => void saveWall()}>
+                  Save wall (Enter)
+                </Button>
+              </div>
+            )}
             {preview && (
               <div className="mt-4 flex flex-wrap items-center gap-3 rounded-xl bg-blue-light-50 px-4 py-3 text-sm dark:bg-blue-light-500/15">
                 <RouteIcon className="h-4 w-4 text-blue-light-500" />
                 <span className="flex-1 text-gray-700 dark:text-gray-300">
                   Route to <b>{preview.to.name}</b>: {preview.length?.toFixed(1)} m · {preview.via.length - 1} via-point{preview.via.length === 2 ? "" : "s"} · starting from {startLabel(preview.start.source)}
                   {preview.snapped_goal && " · goal moved off the wall"}
+                  {preview.narrow && ` · gap only ${preview.narrow.width.toFixed(2)} m at (${preview.narrow.x.toFixed(1)}, ${preview.narrow.y.toFixed(1)}) - narrower than the robot`}
                 </span>
                 <button type="button" aria-label="Clear preview" onClick={() => setPreview(null)} className="text-gray-500 hover:text-gray-800 dark:hover:text-white">
                   <X className="h-4 w-4" />
@@ -347,6 +468,31 @@ export function Navigation() {
           </Card>
         </div>
       </div>
+
+      {/* rename a virtual wall */}
+      <Modal open={!!renaming} onClose={() => setRenaming(null)} className="max-w-[440px]">
+        {renaming && (
+          <form
+            className="p-6"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (await call(() => send("POST", "/api/walls/update", { map_id: working, id: renaming.wall.id, name: renaming.name }))) setRenaming(null);
+            }}
+          >
+            <h4 className="mb-4 text-lg font-semibold text-gray-800 dark:text-white/90">Rename {renaming.wall.name}</h4>
+            <Label htmlFor="wall-name">Name</Label>
+            <Input id="wall-name" autoFocus maxLength={40} value={renaming.name} onChange={(e) => setRenaming({ ...renaming, name: e.target.value })} />
+            <div className="mt-6 flex justify-end gap-3">
+              <Button type="button" variant="outline" onClick={() => setRenaming(null)}>
+                Cancel
+              </Button>
+              <Button type="submit" disabled={!renaming.name.trim()}>
+                Save
+              </Button>
+            </div>
+          </form>
+        )}
+      </Modal>
 
       {/* new waypoint from the map */}
       <PoseModal

@@ -9,6 +9,8 @@ Safety (enforced here on the server, not only in the browser):
 - Go is refused here unless every readiness check passes.
 """
 import asyncio
+import base64
+import binascii
 import math
 import time
 from contextlib import asynccontextmanager
@@ -16,15 +18,107 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 
-from . import __version__, config, errors, mapview, planner, rooms
+import xml.etree.ElementTree as ET
+from urllib.parse import quote
+
+from . import __version__, config, errors, mapview, planner, robotmodel, rooms
 from .aimdk import RpcError
-from .bridge import CAMERAS, run_bridge
-from .navigator import Navigator
+from .assistant import SWITCHES as ASSISTANT_SWITCHES, Assistant
+from .bridge import CAMERA_HOLD, CAMERAS, JOINT_HOLD, call_service, publish_reloc_pose, run_bridge
+from .d1 import D1Error, D1Service
+from .navigator import MIN_CLEARANCE_M, NO_ROUTE_GAP, Navigator
 from .robot import RELOC_TIMEOUT_S
 
 WEB_DIST = config.APP_DIR / "web" / "dist"
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
 MAX_PATH, MAX_POINTS = 4000, 3000
+# How this PC reaches the X2: the robot's LAN, or its own Wi-Fi hotspot (soc0 = 192.168.88.88; soc1 has its own
+# address on that Wi-Fi, 192.168.88.138 on 2026-12-14). Same values as LINKS in web/src/pages/Settings.tsx.
+LINKS = {
+    "lan": {"api_host": "10.0.1.41", "map_port": 50000, "pnc_port": 53176, "loc_state": "10.0.1.40:51057",
+            "mqtt": "10.0.1.40:1883", "bridge_url": "ws://10.0.1.40:8765"},
+    "wifi": {"api_host": "192.168.88.138", "map_port": 50000, "pnc_port": 53176, "loc_state": "192.168.88.88:51057",
+             "mqtt": "192.168.88.88:1883", "bridge_url": "ws://192.168.88.88:8765"},
+}
+LINK_NAMES = {"lan": "LAN cable", "wifi": "robot Wi-Fi (hotspot)"}
+LINK_PING = {"lan": "10.0.1.40", "wifi": "192.168.88.88"}     # soc0 on each link: ping only (no robot service logs it)
+ROBOT_AP_PREFIX = "192.168.88."                                 # this PC gets an address here on the robot's hotspot
+
+
+def link_of(cfg):
+    """Which preset the robot addresses match: "lan", "wifi" or "custom" (edited by hand in Settings)."""
+    for k, v in LINKS.items():
+        if all(str(cfg.get(f)) == str(x) for f, x in v.items()):
+            return k
+    return "custom"
+
+
+async def _pings(host):
+    """One ICMP ping (the system's ping, no window): True if the host answers within a second."""
+    import subprocess
+    import sys
+    args = ["ping", "-n", "1", "-w", "1000", host] if sys.platform == "win32" else ["ping", "-c", "1", "-W", "1", host]
+    try:
+        p = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return await asyncio.wait_for(p.wait(), 4) == 0
+    except (OSError, asyncio.TimeoutError):
+        return False
+
+
+def parse_wlan(text):
+    """`netsh wlan show interfaces` -> the Wi-Fi network (SSID) this PC is connected to, or None."""
+    blocks, cur = [], {}
+    for line in (text or "").splitlines():
+        k, sep, v = line.partition(":")
+        k = k.strip().lower()
+        if not sep or not k:
+            continue
+        if k == "name" and cur:
+            blocks.append(cur)
+            cur = {}
+        cur[k] = v.strip()
+    blocks.append(cur)
+    return next((b["ssid"] for b in blocks if b.get("state", "").lower() == "connected" and b.get("ssid")), None)
+
+
+def _local_ipv4():
+    import socket
+    try:
+        return {a[4][0] for a in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)}
+    except OSError:
+        return set()
+
+
+async def pc_wifi():
+    """{"ssid": the Wi-Fi network this PC is on (None: not connected or unknown), "on_robot_ap": it has an address on
+    the robot's hotspot}. Windows tends to go back to a network with internet when the hotspot drops."""
+    import subprocess
+    import sys
+    ssid = None
+    if sys.platform == "win32":
+        try:
+            p = await asyncio.create_subprocess_exec("netsh", "wlan", "show", "interfaces", stdout=asyncio.subprocess.PIPE,
+                                                     stderr=asyncio.subprocess.DEVNULL,
+                                                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            out, _ = await asyncio.wait_for(p.communicate(), 5)
+            ssid = parse_wlan(out.decode("oem", errors="replace"))
+        except (OSError, asyncio.TimeoutError, LookupError):
+            pass
+    on_ap = any(a.startswith(ROBOT_AP_PREFIX) for a in await asyncio.to_thread(_local_ipv4))
+    return {"ssid": ssid, "on_robot_ap": on_ap}
+
+
+async def probe_links(out, every=10.0, wifi=None):
+    """Keep out = {"lan": bool, "wifi": bool}: can this PC reach the robot on each link right now.
+    wifi (dict): kept as pc_wifi() - which Wi-Fi network this PC is on."""
+    while True:
+        res = await asyncio.gather(*(_pings(h) for h in LINK_PING.values()))
+        out.update(dict(zip(LINK_PING, res)))
+        if wifi is not None:
+            wifi.update(await pc_wifi())
+        await asyncio.sleep(every)
+FIT_MARGIN_M = 1.5            # metres kept around the explored area when a map is shown cropped (?fit=1)
 
 
 class ApiError(Exception):
@@ -48,11 +142,17 @@ def _thin(seq, limit):
     return [seq[int(i * step)] for i in range(limit)]
 
 
-def create_app(cfg, api, robot, log, start_live=None, background=True, navigator=None, routes=None):
+def create_app(cfg, api, robot, log, start_live=None, background=True, navigator=None, routes=None, d1=None,
+               assistant=None, walls=None):
     """start_live() starts the MQTT subscriber; background=False (tests) runs no poller, bridge or MQTT."""
-    tasks, png_cache = [], {}
-    nav = navigator or Navigator(cfg, api, robot)
+    tasks, png_cache, fit_cache, link_up, pc_net = [], {}, {}, {}, {}
+    walls = walls or rooms.Walls(config.DATA_DIR / "walls.json")
+    nav = navigator or Navigator(cfg, api, robot, walls=walls)
+    if getattr(nav, "walls", None) is None:
+        nav.walls = walls
     routes = routes or rooms.Routes(config.DATA_DIR / "routes.json")
+    helper = assistant or Assistant(config.DATA_DIR / "assistant.json")
+    d1 = d1 or D1Service(cfg, config.APP_DIR / "d1", config.DATA_DIR / "d1-server.log")
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -73,11 +173,17 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
                 start_live()
             tasks.append(asyncio.create_task(robot.poll_forever()))
             tasks.append(asyncio.create_task(run_bridge(robot.bridge, lambda: cfg["bridge_url"])))
+            tasks.append(asyncio.create_task(probe_links(link_up, wifi=pc_net)))
         yield
         for t in tasks:
             t.cancel()
+        if d1.running():                                  # don't leave the D1 server behind when the console closes
+            try:
+                await asyncio.to_thread(d1.stop)
+            except D1Error:
+                pass
 
-    app = FastAPI(title="X2 Reception Console", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title="AgiBot Console", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
     # ------------------------------------------------------------------ guard
     @app.middleware("http")
@@ -102,6 +208,18 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
         ("POST", "/api/rooms/update"): "Couldn't update the waypoint", ("POST", "/api/routes"): "Couldn't save the tour",
         ("DELETE", "/api/routes"): "Couldn't delete the tour", ("POST", "/api/pose"): "Couldn't set the robot position",
         ("POST", "/api/settings"): "Couldn't save the settings", ("GET", "/api/plan"): "No route to that waypoint",
+        ("GET", "/api/route-check"): "Couldn't check the way to that waypoint",
+        ("POST", "/api/walls"): "Couldn't save the virtual wall", ("DELETE", "/api/walls"): "Couldn't delete the virtual wall",
+        ("POST", "/api/walls/update"): "Couldn't rename the virtual wall",
+        ("POST", "/api/robot"): "Couldn't switch robots", ("POST", "/api/d1/service/start"): "Couldn't start the D1 server",
+        ("POST", "/api/d1/service/stop"): "Couldn't stop the D1 server",
+        ("POST", "/api/reloc/match"): "Couldn't align the LiDAR with the map",
+        ("POST", "/api/maps/import"): "Couldn't import the map",
+        ("POST", "/api/assistant"): "Couldn't save the assistant settings",
+        ("POST", "/api/link"): "Couldn't switch the robot link",
+        ("GET", "/api/volume"): "Couldn't read the robot's volume",
+        ("POST", "/api/volume"): "Couldn't set the robot's volume",
+        ("POST", "/api/assistant/try"): "Couldn't try that sentence",
     }
 
     def title_for(request: Request):
@@ -110,6 +228,8 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
             return errors.TITLES.get(action, f"Couldn't run {action}")
         if request.url.path.startswith("/api/maps/"):
             return "Couldn't load the map"
+        if request.url.path.startswith("/api/d1/x/"):
+            return "D1 request failed" if request.method == "GET" else "The D1 didn't accept that"
         return ROUTE_TITLES.get((request.method, request.url.path), "Something went wrong")
 
     def failure(request, status, msg, robot_code=None):
@@ -127,6 +247,10 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
     async def api_error(request, exc: ApiError):
         return failure(request, exc.status, exc.message)
 
+    @app.exception_handler(D1Error)
+    async def d1_error(request, exc: D1Error):
+        return failure(request, exc.status, str(exc))
+
     def ok(message, **extra):
         return {"ok": True, "message": message, **extra}
 
@@ -142,7 +266,6 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
     def state():
         now = time.time()
         snap = robot.live.snapshot()
-        loc_id, loc_name = robot.localized_map()
         trip = dict(robot.trip) if robot.trip else None
         if trip:
             trip["elapsed"] = (trip["ended"] or now) - trip["started"]
@@ -159,6 +282,8 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
         battery = snap["battery"]
         return {
             "version": __version__, "now": now, "read_only": bool(cfg["read_only"]),
+            "link": link_of(cfg), "links_up": dict(link_up), "pc_wifi": dict(pc_net) or None,
+            "robot": cfg.get("robot", "x2"), "d1_url": d1.base(),
             "api": {"ok": robot.api_ok, "error": robot.api_error,
                     **(errors.explain(robot.api_error) if robot.api_ok is False else {})},
             "live": {"status": snap["status"], "error": snap["error"], "channels": len(snap["channels"]),
@@ -167,11 +292,14 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
             "battery": None if battery is None else float(battery),
             "main_state": robot.main_state(), "slam_state": robot.slam_state(), "loc_running": robot.loc_running,
             "build_progress": snap["build_progress"],
-            "localized": {"id": loc_id, "name": loc_name or (robot.map_name(loc_id) if loc_id else "")},
+            "localized": robot.localization(),
             "working": {"id": robot.working, "name": robot.map_name(robot.working) if robot.working else ""},
             "maps": [{"id": m["id"], "name": m["name"]} for m in robot.maps],
             "nav": {"state": robot.nav_state, "task": robot.nav_task},
-            "trip": trip, "reloc": reloc, "reloc_timeout": RELOC_TIMEOUT_S,
+            "trip": trip, "reloc": reloc, "reloc_timeout": RELOC_TIMEOUT_S, "scan_match": robot.scan_match,
+            "pnc_replies": [{"at": t, "text": s} for t, s in robot.bridge.pnc_replies[-5:]],
+            "saved_maps": robot.store.list(),
+            "last_working": robot.working or robot.store.index().get("working"),
             "readiness": [{"ok": bool(o), "text": t} for o, t in robot.readiness()],
             "ready": robot.ready_to_guide() and not nav.busy(),
             "pose": robot.pose_estimate(), "pose_note": robot.pose_note,
@@ -190,18 +318,102 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
     def activity():
         return {"lines": log.lines()}
 
+    # ---------------------------------------------------------- which robot
+    @app.get("/api/robot")
+    def robot_get():
+        return {"robot": cfg.get("robot", "x2")}
+
+    @app.post("/api/robot")
+    async def robot_set(request: Request):
+        d = await body_of(request)
+        new = str(d.get("robot", ""))
+        if new not in ("x2", "d1"):
+            raise ApiError(400, "Robot must be x2 or d1")
+        current = cfg.get("robot", "x2")
+        if new != current:
+            if current == "x2" and (nav.busy() or robot.nav_state in ("RUNNING", "PAUSED")):
+                raise ApiError(409, "The X2 is navigating - stop it before switching robots")
+            if current == "d1" and d1.reachable():
+                try:
+                    st, m = await asyncio.to_thread(d1.relay, "GET", "/api/motion")
+                except D1Error:
+                    st, m = 0, {}
+                if st == 200 and m.get("requested"):
+                    raise ApiError(409, "The D1 has motion enabled (follow/teleop armed) - press STOP before switching robots")
+            cfg["robot"] = new
+            config.save(cfg)
+        name = "AgiBot X2 Ultra" if new == "x2" else "AgiBot D1 EDU"
+        return ok(f"Now working with the {name}", robot=new)
+
+    # ------------------------------------------------------------- D1 EDU
+    @app.get("/api/d1/service")
+    async def d1_status():
+        return await asyncio.to_thread(d1.status) | {"defaults": {k: cfg[k] for k in ("d1_mode", "d1_imgsz", "d1_source", "d1_ssh")}}
+
+    @app.post("/api/d1/service/start")
+    async def d1_start(request: Request):
+        d = await body_of(request)
+        if request.headers.get("x-x2-confirm") != "yes":
+            raise ApiError(403, "Command needs operator confirmation")
+        mode = str(d.get("mode") or cfg["d1_mode"])
+        try:
+            imgsz = int(d.get("imgsz") or cfg["d1_imgsz"])
+        except (TypeError, ValueError) as exc:
+            raise ApiError(400, "Image size must be a number (320 or 640)") from exc
+        source = str(d.get("source") or cfg["d1_source"]).strip()
+        result = await asyncio.to_thread(d1.start, mode, imgsz, source)
+        cfg.update(d1_mode=mode, d1_imgsz=imgsz, d1_source=source)
+        config.save(cfg)
+        return ok(f"D1 server starting ({mode})", **result)
+
+    @app.post("/api/d1/service/stop")
+    async def d1_stop():
+        return ok("D1 server stopped", **(await asyncio.to_thread(d1.stop)))
+
+    @app.api_route("/api/d1/x/{path:path}", methods=["GET", "POST"])
+    async def d1_relay(path: str, request: Request):
+        body = await body_of(request) if request.method == "POST" else None
+        status, data = await asyncio.to_thread(d1.relay, request.method, "/" + path, body)
+        return JSONResponse(data, status_code=status)
+
     # ------------------------------------------------------------------- maps
+    @app.post("/api/maps/import")
+    async def map_import(request: Request):
+        """A map from files on this PC: the PNG (base64) and its JSON, like the robot's Get2DWholeMap answer."""
+        d = await body_of(request)
+        try:
+            png = base64.b64decode(str(d.get("png_b64", "")).split(",", 1)[-1], validate=True)
+            info = d.get("info") if isinstance(d.get("info"), dict) else {}
+            mid = await asyncio.to_thread(robot.store.import_pair, png, info)
+        except (ValueError, binascii.Error) as exc:
+            raise ApiError(400, f"Can't import: {exc}") from exc
+        robot.map_cache.pop(mid, None)
+        for key in [k for k in png_cache if k[0] == mid]:
+            png_cache.pop(key)
+        fit_cache.pop(mid, None)
+        return ok(f"Imported {info.get('map_name')}", map_id=mid)
+
+    async def map_box(map_id, mv):
+        """The explored part of a map (cached): what the console's map views show."""
+        if map_id not in fit_cache:
+            margin = int(round(FIT_MARGIN_M * mv["meta"]["res"]))
+            fit_cache[map_id] = await asyncio.to_thread(mapview.content_box, mv["png"], margin)
+        return fit_cache[map_id]
+
     @app.get("/api/maps/{map_id}/meta")
-    async def map_meta(map_id: str):
+    async def map_meta(map_id: str, fit: int = 0):
+        """fit=1: the metadata of the cropped view (explored area + margin) that /image?fit=1 returns."""
         mv = await robot.map_view(map_id)
-        return mv["meta"]
+        return mapview.fit_meta(mv["meta"], await map_box(map_id, mv)) if fit else mv["meta"]
 
     @app.get("/api/maps/{map_id}/image")
-    async def map_image(map_id: str, theme: str = "light"):
-        key = (map_id, theme)
+    async def map_image(map_id: str, theme: str = "light", fit: int = 0):
+        key = (map_id, theme, bool(fit))
         if key not in png_cache:
             mv = await robot.map_view(map_id)
-            png_cache[key] = await asyncio.to_thread(lambda: mapview.png_bytes(mapview.recolor(mv["png"], theme)))
+            box = await map_box(map_id, mv) if fit else None
+            png_cache[key] = await asyncio.to_thread(
+                lambda: mapview.png_bytes(mapview.recolor(mv["png"], theme).crop(box) if box else mapview.recolor(mv["png"], theme)))
         return Response(png_cache[key], media_type="image/png", headers={"Cache-Control": "max-age=3600"})
 
     @app.get("/api/live/image")
@@ -221,6 +433,40 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
                 "path": _thin(rt["path"], MAX_PATH), "points": _thin(rt["points"], MAX_POINTS)}
 
     # ------------------------------------------------------------------ rooms
+    # ------------------------------------------------------------------ reception assistant (voice phrases, replies)
+    def room_names(mid):
+        return [r["name"] for r in robot.rooms.list(mid)] if mid else []
+
+    @app.get("/api/assistant")
+    def assistant_get():
+        """Switches, the robot's replies, and what visitors may say for each room of the working map."""
+        mid, c = robot.working, helper.config()
+        return {"switches": {k: c[k] for k in ASSISTANT_SWITCHES}, "replies": c["replies"],
+                "map_id": mid, "map_name": robot.map_name(mid) if mid else "",
+                "rooms": [{"name": n, "phrases": p} for n, p in helper.phrases_for(mid, room_names(mid)).items()],
+                # hearing, speaking and the bow go through the robot's own bridge (ROS 2): not connected yet
+                "robot_link": False}
+
+    @app.post("/api/assistant")
+    async def assistant_save(request: Request):
+        d = await body_of(request)
+        try:
+            helper.save(d, robot.working, room_names(robot.working))
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
+        return ok("Assistant settings saved")
+
+    @app.post("/api/assistant/try")
+    async def assistant_try(request: Request):
+        """What the robot would do if a visitor said this sentence. Sends nothing to the robot."""
+        d = await body_of(request)
+        text = str(d.get("text") or "").strip()
+        if not text:
+            raise ApiError(400, "Type what a visitor might say")
+        if not robot.working:
+            raise ApiError(400, "No working map - its rooms are what visitors can ask for")
+        return helper.answer(text, robot.working, room_names(robot.working))
+
     @app.get("/api/rooms")
     def rooms_list(map_id: str = ""):
         mid = map_id or robot.working
@@ -246,6 +492,45 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
             raise ApiError(400, "No working map")
         robot.rooms.remove(mid, name)
         return ok(f"Room {name} deleted")
+
+    # ------------------------------------------------------------ virtual walls (on this PC, per map)
+    @app.get("/api/walls")
+    def walls_list(map_id: str = ""):
+        mid = map_id or robot.working
+        return {"map_id": mid, "walls": walls.list(mid) if mid else []}
+
+    @app.post("/api/walls")
+    async def walls_add(request: Request):
+        d = await body_of(request)
+        mid = str(d.get("map_id") or robot.working or "")
+        if not mid:
+            raise ApiError(400, "Set a working map first")
+        try:
+            wall = walls.add(mid, d.get("points") or [], str(d.get("name") or ""))
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
+        log.add("OK", f"virtual wall saved on map {mid}: {wall['name']} ({len(wall['points'])} points)")
+        return ok(f"{wall['name']} saved", wall=wall)
+
+    @app.post("/api/walls/update")
+    async def walls_rename(request: Request):
+        d = await body_of(request)
+        mid = str(d.get("map_id") or robot.working or "")
+        try:
+            name = walls.rename(mid, int(d.get("id", 0)), str(d.get("name") or ""))
+        except (TypeError, ValueError) as exc:
+            raise ApiError(400, str(exc)) from exc
+        return ok(f"Renamed to {name}")
+
+    @app.delete("/api/walls")
+    def walls_delete(id: int, map_id: str = ""):  # noqa: A002 - the query parameter is called id
+        mid = map_id or robot.working
+        try:
+            walls.remove(mid, id)
+        except ValueError as exc:
+            raise ApiError(404, str(exc)) from exc
+        log.add("OK", f"virtual wall {id} deleted on map {mid}")
+        return ok("Virtual wall deleted")
 
     @app.post("/api/rooms/update")
     async def rooms_update(request: Request):
@@ -319,10 +604,29 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
         try:
             res = await nav.plan_to(room)
         except planner.PlanError as exc:
-            raise ApiError(409, str(exc)) from exc
+            msg = str(exc)
+            if msg.startswith("No route"):          # say whether a gap narrower than the clearance is the cause
+                way = await nav.check_way(room)
+                if way and way.get("walled"):
+                    msg = way["warning"]
+                elif way and way["narrow"]:
+                    g = way["narrow"]
+                    msg = NO_ROUTE_GAP.format(c=float(cfg.get("plan_inflate_m", 0.45)), w=g["width"], x=g["x"], y=g["y"])
+            raise ApiError(409, msg) from exc
         except RpcError as exc:
             raise ApiError(502, f"Map not available: {exc}") from exc
         return {"ok": True, "to": room} | res
+
+    @app.get("/api/route-check")
+    async def route_check(to: str):
+        """When the robot plans the route itself: does the map have a way from the robot to the waypoint that the
+        robot fits through? Names the narrowest gap if not. Sends nothing to the robot."""
+        if not robot.working:
+            raise ApiError(400, "No working map")
+        room = find_room(to)
+        way = await nav.check_way(room)
+        return ({"ok": True, "to": room, "known": way is not None, "walls": len(walls.list(robot.working))}
+                | (way or {"narrow": None, "closed": False, "warning": None}))
 
     # --------------------------------------------------------------- commands
     def active_trip():
@@ -373,7 +677,7 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
             if mid != robot.working:
                 raise ApiError(400, "Set it as the working map first")
             await asyncio.to_thread(api.start_relocalization, mid, confirmed=True)
-            robot.start_reloc(mid)
+            robot.start_reloc(mid, how="global")             # the robot stops its localization before answering
             return ok("Relocalization started")
 
         if action == "stop-reloc":
@@ -424,6 +728,45 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
                 t["ended"], t["state"] = time.time(), "CANCELLED"
             return ok("Stop sent")
 
+        if action == "relocalize-pose":
+            # AgiBot's documented relocalization from a pose (X2 docs, SLAM page): "start_relocalization:<map_id>" on
+            # /integrated_command, then the pose on /relocalization_pose - sent through the camera bridge on the robot.
+            if cfg.get("read_only"):
+                raise ApiError(403, "Read-only mode is on (Settings) - command not sent")
+            if not robot.working:
+                raise ApiError(400, "No working map - set one first")
+            url = cfg.get("bridge_url") or ""
+            if not url:
+                raise ApiError(409, "No camera bridge set - the position goes to the robot through foxglove_bridge")
+            try:
+                x, y, yaw = float(d["x"]), float(d["y"]), float(d["yaw"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ApiError(400, "Pose needs x, y (metres) and yaw (radians)") from exc
+            if not all(math.isfinite(v) for v in (x, y, yaw)):
+                raise ApiError(400, "Pose values must be numbers")
+            mid = robot.working
+            try:
+                mv = await robot.map_view(mid)
+            except RpcError as exc:
+                raise ApiError(502, f"Can't read the working map to place the position: {exc}") from exc
+            px = mapview.reloc_pixel(x, y, mv["meta"])
+            if px is None:
+                raise ApiError(400, "That position is outside the working map")
+            u, v = px                                        # the robot reads map pixels, not metres
+            before = await robot.read_loc_running()
+            log.add("COMMAND", f"bridge {url}: start_relocalization:{mid} + /relocalization_pose map pixel ({u}, {v}) "
+                               f"= x {x:.2f} m, y {y:.2f} m, facing {math.degrees(yaw):.0f} deg")
+            try:
+                await publish_reloc_pose(url, mid, u, v, yaw)
+            except Exception as exc:
+                log.add("FAILED", f"relocalize-pose: {exc.__class__.__name__}: {exc}")
+                raise ApiError(502, f"Camera bridge {url}: {exc.__class__.__name__}: {exc}") from exc
+            log.add("OK", "relocalize-pose sent")
+            robot.start_reloc(mid, how="pose", running_before=before)
+            await robot.read_loc_running()                   # stopped now = the robot took the command
+            robot.set_pose(x, y, yaw, "set by operator")
+            return ok("Position sent; the robot relocalizes from it")
+
         if action == "relocalize-at":
             # The X2's relocalize-with-pose request is not confirmed yet (read-only check: C:\X2\inspect\inspect8.sh),
             # so: remember the operator's pose for route planning, and run the robot's documented global relocalization.
@@ -434,11 +777,57 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
             except (KeyError, TypeError, ValueError) as exc:
                 raise ApiError(400, "Pose needs x, y and yaw_deg") from exc
             await asyncio.to_thread(api.start_relocalization, robot.working, confirmed=True)
-            robot.start_reloc(robot.working)
+            robot.start_reloc(robot.working, how="global")
             robot.set_pose(x, y, yaw, "set by operator")
             return ok("Relocalization started; your position is used as the route start")
 
         raise ApiError(404, f"Unknown command {action}")
+
+    # ------------------------------------------------- LiDAR vs the map
+    @app.get("/api/reloc/scan")
+    def reloc_scan():
+        """The latest LiDAR scan (level body frame, metres) and the robot's own pose estimate, for the overlay."""
+        b, now = robot.bridge, time.time()
+        scan = robot.fresh_scan(max_age=60.0) or []          # the robot stands still: a scan up to 1 min old still fits
+        step = max(1, len(scan) // 700)
+        sp = robot.fresh_slam(max_age=5.0) or robot.live_pose()   # the bridge's SLAM pose, else the robot's MQTT pose
+        good_at = b.lidar[1] if b.lidar else 0.0
+        return {
+            "bridge": b.status,
+            "points": [[round(x, 2), round(y, 2)] for x, y in scan[::step]],
+            "scan_age": (now - b.scan2d[1]) if b.scan2d else None,
+            # live bridge, but no LiDAR frame with points for 10 s (the robot sends empty frames, or none at all)
+            "lidar_empty": b.status == "live" and now - b.connected_at > 10 and now - good_at > 10,
+            "slam": {"x": sp["x"], "y": sp["y"], "yaw": sp["yaw"], "age": now - sp["at"]} if sp else None,
+            "match": robot.scan_match,
+        }
+
+    @app.post("/api/reloc/match")
+    async def reloc_match(request: Request):
+        """Fit the scan to the working map on this PC: "local" near the given pose, or "global" over the whole map."""
+        d = await body_of(request)
+        if not robot.working:
+            raise ApiError(400, "No working map - set one first")
+        scan = robot.fresh_scan(max_age=60.0)
+        if not scan or len(scan) < 20:
+            raise ApiError(409, "No LiDAR scan from the robot in the last 60 s")
+        field = await robot.map_field(robot.working)
+        if d.get("mode") == "global":
+            r = await asyncio.to_thread(field.search, scan)
+            if not r:
+                raise ApiError(409, "The map has no free space to search")
+        else:
+            try:
+                x, y, yaw = float(d["x"]), float(d["y"]), float(d["yaw"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ApiError(400, "Pose needs x, y (metres) and yaw (radians)") from exc
+            if d.get("mode") == "score":                       # just measure this pose (manual alignment)
+                sc, _ = field.score(scan, x, y, yaw)
+                r = (x, y, yaw, sc)
+            else:
+                r = await asyncio.to_thread(field.refine, scan, x, y, yaw)
+        _, on = field.score(scan, r[0], r[1], r[2])
+        return {"x": r[0], "y": r[1], "yaw": r[2], "score": round(r[3], 3), "on": round(on, 3), "points": len(scan)}
 
     # --------------------------------------------------------------- settings
     FIELDS = ("read_only", "api_host", "map_port", "pnc_port", "loc_state", "mqtt", "bridge_url",
@@ -447,6 +836,17 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
     @app.get("/api/settings")
     def settings_get():
         return {k: cfg[k] for k in FIELDS} | {"version": __version__, "data_dir": str(config.DATA_DIR)}
+
+    @app.post("/api/link")
+    async def link_set(request: Request):
+        """One click: use the LAN or the robot Wi-Fi addresses (the rest of the settings stay). Applies at once."""
+        d = await body_of(request)
+        k = str(d.get("link") or "")
+        if k not in LINKS:
+            raise ApiError(400, "Link must be 'lan' or 'wifi'")
+        cfg.update(LINKS[k])
+        config.save(cfg)
+        return ok(f"Connected through the {LINK_NAMES[k]}", link=k, reachable=link_up.get(k), pc_wifi=dict(pc_net) or None)
 
     @app.post("/api/settings")
     async def settings_set(request: Request):
@@ -470,15 +870,107 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
             raise ApiError(400, "Robot API host and ports are required")
         if new["planner"] not in ("console", "robot"):
             raise ApiError(400, "Planner must be 'console' or 'robot'")
-        if not 0.3 <= new["plan_inflate_m"] <= 1.5 or not 2.0 <= new["plan_via_max_m"] <= 30.0:
-            raise ApiError(400, "Wall clearance 0.3-1.5 m, longest leg 2-30 m")
+        if not MIN_CLEARANCE_M <= new["plan_inflate_m"] <= 1.5 or not 2.0 <= new["plan_via_max_m"] <= 30.0:
+            raise ApiError(400, f"Wall clearance {MIN_CLEARANCE_M}-1.5 m, longest leg 2-30 m")
         cfg.update(new)
         config.save(cfg)
         return ok("Settings saved")
 
+    # ---------------------------------------------------------------- joints and speaker (robot ROS 2 via the bridge)
+    GET_VOLUME, SET_VOLUME = "/aimdk_5Fmsgs/srv/GetVolume", "/aimdk_5Fmsgs/srv/SetVolume"
+
+    MODEL_TYPES = {".urdf": "application/xml", ".stl": "model/stl", ".dae": "model/vnd.collada+xml", ".obj": "text/plain"}
+
+    @app.get("/api/robot-model/{path:path}")
+    def robot_model_file(path: str):
+        """The robot's URDF and its meshes, from this PC's copy (data/robot_model), for the Joints page 3D view.
+        Only files inside that folder, only model types; nothing from the robot."""
+        root = (config.DATA_DIR / "robot_model").resolve()
+        f = (root / path).resolve()
+        if root not in f.parents or not f.is_file() or f.suffix.lower() not in MODEL_TYPES:
+            raise ApiError(404, "No such robot model file on this PC")
+        return FileResponse(f, media_type=MODEL_TYPES[f.suffix.lower()], headers={"Cache-Control": "max-age=3600"})
+
+    @app.get("/api/joints")
+    def joints():
+        """Joint positions, speeds and torques per body part, plus motor temperatures. Asking keeps the joint
+        subscriptions open (JOINT_HOLD); the Joints page asks every second."""
+        b, now = robot.bridge, time.time()
+        b.joints_wanted_until = now + JOINT_HOLD
+        return {"bridge": b.status, "typed": GET_VOLUME in b.services,     # bridge started with the robot's msgs
+                "groups": {g: v | {"age": round(now - v["at"], 1)} for g, v in b.joints.items()},
+                "motors": {n: v | {"age": round(now - v["at"], 1)} for n, v in b.motors.items()},
+                "model": model_figure(b.joints)}
+
+    def model_figure(groups):
+        """Where each joint is now, from the robot's URDF (data/robot_model) and its joint angles; None without a URDF."""
+        try:
+            found = robotmodel.load(config.DATA_DIR / "robot_model")
+        except (OSError, ValueError, ET.ParseError):
+            return None
+        if not found:
+            return None
+        path, model = found
+        q = {j["name"]: j["position"] for g in groups.values() for j in g["joints"] if j.get("position") is not None}
+        p = model.pose(q)
+        r3 = lambda v: [round(x, 3) for x in v]                    # noqa: E731
+        try:                                                        # the 3D view loads the URDF and its meshes from here
+            rel = path.resolve().relative_to((config.DATA_DIR / "robot_model").resolve()).as_posix()
+            url = "/api/robot-model/" + "/".join(quote(part) for part in rel.split("/"))
+        except ValueError:
+            url = None
+        return {"file": path.name, "name": model.name, "url": url,
+                "joints": {n: r3(v["xyz"]) for n, v in p["joints"].items() if v["moving"]},
+                "bones": [[r3(f), r3(t)] for f, t, _ in p["bones"]],
+                "matched": len(set(q) & set(model.moving)), "moving": len(model.moving)}
+
+    async def bridge_call(name, request):
+        try:
+            return await call_service(robot.bridge, name, request)
+        except RuntimeError as exc:
+            raise ApiError(502, f"Camera bridge: {exc}") from exc
+
+    @app.get("/api/volume")
+    async def volume_get():
+        """The built-in speaker's volume (0-100): from the robot's volume topic, else asked with GetVolume."""
+        v = robot.bridge.volume
+        if not v or time.time() - v["at"] > 120:
+            r = await bridge_call(GET_VOLUME, {})
+            robot.bridge.volume = v = {"value": int(r.get("audio_volume", 0)), "at": time.time()}
+        return {"volume": v["value"], "age": round(time.time() - v["at"], 1)}
+
+    @app.post("/api/volume")
+    async def volume_set(request: Request):
+        d = await body_of(request)
+        try:
+            want = int(d.get("volume"))
+        except (TypeError, ValueError) as exc:
+            raise ApiError(400, "Volume must be a number 0-100") from exc
+        if not 0 <= want <= 100:
+            raise ApiError(400, "Volume must be 0-100")
+        if cfg.get("read_only"):
+            raise ApiError(403, "Read-only mode is on (Settings) - command not sent")
+        log.add("COMMAND", f"SetVolume {want} (bridge)")
+        try:
+            r = await bridge_call(SET_VOLUME, {"audio_volume": want})
+        except ApiError as exc:
+            log.add("FAILED", f"SetVolume: {exc.message}")
+            raise
+        got = int(r.get("audio_volume", want))
+        robot.bridge.volume = {"value": got, "at": time.time()}
+        log.add("OK", f"SetVolume: speaker at {got}")
+        return ok(f"Speaker volume {got}", volume=got)
+
     # ---------------------------------------------------------------- sensors
+    @app.get("/api/cameras/watch")
+    def cameras_watch():
+        """The Sensors page is open: keep the camera subscriptions (it calls this every few seconds)."""
+        robot.bridge.camera_wanted_until = time.time() + CAMERA_HOLD
+        return {"until": robot.bridge.camera_wanted_until}
+
     @app.get("/api/camera/{index}")
     def camera(index: int):
+        robot.bridge.camera_wanted_until = time.time() + CAMERA_HOLD    # cameras stay subscribed while viewed
         names = list(CAMERAS)
         if not 0 <= index < len(names) or names[index] not in robot.bridge.frames:
             raise ApiError(404, "No frame")

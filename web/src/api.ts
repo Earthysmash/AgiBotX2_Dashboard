@@ -7,28 +7,66 @@ export type Trip = {
 };
 export type Reloc = {
   map_id: string; name: string; started: number; result: string | null; ended: number | null; elapsed: number;
+  /** success seen as: "robot" (its task state says localized) or "slam" (its SLAM stopped for the search and runs again) */
+  how?: string;
+  /** "global" (the robot searched the whole map) or "pose" (Send to robot) */
+  via?: string;
 };
-export type MapMeta = { w: number; h: number; res: number; ox: number; oy: number; name?: string; id?: string };
+/** LiDAR at the robot's own pose estimate vs the working map: on = share of scan points on walls */
+export type ScanMatch = { on: number; score: number; points: number; at: number; map_id: string };
+export type Pose2 = { x: number; y: number; yaw: number };
+export type RelocScan = {
+  bridge: string; points: [number, number][]; scan_age: number | null; lidar_empty: boolean;
+  slam: (Pose2 & { age: number }) | null; match: ScanMatch | null;
+};
+export type MatchResult = Pose2 & { score: number; on: number; points: number };
+/** saved: shown from this PC's copy (the robot's map service could not give it) */
+/** crop: [u0, v0, u1, v1] of the full map when the view is cropped to the explored area (?fit=1) */
+export type MapMeta = {
+  w: number; h: number; res: number; ox: number; oy: number; name?: string; id?: string; saved?: boolean;
+  crop?: [number, number, number, number]; full_w?: number; full_h?: number;
+};
+export type SavedMap = { id: string; name: string; source: string; saved_at: number | null };
 export type Pose = [number, number, number];
 export type Realtime = MapMeta & { robot: Pose | null; robot_m: [number, number] | null; path_len: number; at: number };
 export type Camera = { id: number; name: string; age: number | null };
 export type RobotPose = { x: number; y: number; yaw: number; source: string; at: number; map_id: string | null };
 export type Via = [number, number, number];
-export type Leg = { path: [number, number][]; via: Via[]; length: number | null; note?: string };
+/** the narrowest spot on a route: grid clearance to the nearest wall and the real gap width, metres */
+export type Gap = { x: number; y: number; clearance: number; width: number };
+export type Leg = { path: [number, number][]; via: Via[]; length: number | null; note?: string; narrow?: Gap | null };
 export type Stop = { name: string; x: number; y: number; yaw: number; dwell: number };
 export type Job = {
   kind: "trip" | "tour"; name: string; stops: Stop[]; stop_i: number; via_i: number; leg: Leg | null;
   state: "planning" | "running" | "paused" | "dwell" | "done" | "failed" | "cancelled"; message: string;
   started: number; ended: number | null; task_id: string | null; paused: boolean; mode: string; elapsed: number;
   reason?: string; hint?: string;
+  /** a failed trip: the gap narrower than the robot on the way (the map marks it) */
+  blocked_at?: Gap | null;
+  /** a trip stopped at a virtual wall: which one, where, and how it was seen */
+  wall_hit?: { name: string; x: number; y: number; how: "route" | "position"; topic?: string } | null;
 };
-export type Plan = Leg & { ok: true; to: Room; start: RobotPose; snapped_start: boolean; snapped_goal: boolean };
+/** warning: the robot stands too close to a wall or an unmapped area for its own planner (start_clearance metres) */
+export type Plan = Leg & {
+  ok: true; to: Room; start: RobotPose; snapped_start: boolean; snapped_goal: boolean; start_clearance?: number; warning?: string;
+};
 export type Route = { name: string; stops: { waypoint: string; dwell: number }[] };
+/** robot plans: does the map have a way the robot fits through? (known = the console could check) */
+export type RouteCheck = { ok: true; to: Room; known: boolean; narrow: Gap | null; closed: boolean; walled?: boolean; warning: string | null; walls?: number };
+
+export type RobotId = "x2" | "d1";
 
 export type State = {
   version: string;
   now: number;
   read_only: boolean;
+  /** which robot addresses are in use, and which links reach the robot from this PC (ping, every 10 s) */
+  link?: "lan" | "wifi" | "custom";
+  links_up?: Partial<Record<"lan" | "wifi", boolean>>;
+  /** this PC's Wi-Fi network (ssid null: not connected or unknown) and whether it has an address on the robot's hotspot */
+  pc_wifi?: { ssid: string | null; on_robot_ap: boolean } | null;
+  robot: RobotId;
+  d1_url: string;
   api: { ok: boolean | null; error: string } & Explained;
   live: { status: string; error: string; channels: number } & Explained;
   mode: string;
@@ -39,13 +77,19 @@ export type State = {
   slam_state: string;
   loc_running: boolean | null;
   build_progress: number | null;
-  localized: { id: string | null; name: string };
+  /** id: the map the robot is localized on (its task flag, or its SLAM on the working map); how: "robot" | "slam" */
+  localized: { id: string | null; name: string; how?: string | null; flag?: string | null; fit?: number | null; text?: string };
   working: { id: string | null; name: string };
   maps: { id: string; name: string }[];
   nav: { state: string; task: string };
   trip: Trip | null;
   reloc: Reloc | null;
   reloc_timeout: number;
+  scan_match: ScanMatch | null;
+  /** maps saved on this PC (copies of robot maps, and imported ones) */
+  saved_maps: SavedMap[];
+  /** the working map, or the last one the robot reported while its map service is down */
+  last_working: string | null;
   readiness: Readiness[];
   ready: boolean;
   pose: RobotPose | null;
@@ -61,6 +105,8 @@ export type State = {
 };
 
 export type Room = { name: string; x: number; y: number; yaw: number };
+/** a virtual wall (on this PC, per map): a polyline in map metres the console's routes and trips don't cross */
+export type Wall = { id: number; name: string; points: [number, number][] };
 export type LiveOverlay = {
   live: boolean; meta?: MapMeta; robot?: Pose | null; path?: [number, number][]; points?: [number, number][];
 };
@@ -100,7 +146,8 @@ async function handle(r: Response) {
   return data;
 }
 
-export type Explained = { reason?: string; hint?: string };
+/** short: a few words for status labels when the cause is known (e.g. the X2 map service is off: robot license). */
+export type Explained = { reason?: string; hint?: string; short?: string };
 
 export function getJSON<T>(path: string): Promise<T> {
   return fetch(path, { cache: "no-store" }).then(handle) as Promise<T>;

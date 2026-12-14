@@ -6,6 +6,7 @@ import { AreaChart, RadialGauge } from "../components/charts";
 import { LEGEND, Legend, MapView } from "../components/MapView";
 import { Badge, Card, CardHeader, Checklist, Empty, PageHeader, Segmented, type Tone } from "../components/ui";
 import { useApp } from "../context";
+import { useRelocAssist } from "./RelocAssist";
 import { cx, fmtSecs, NAV_READY_MODES, parseLog, pretty } from "../util";
 
 function Metric({ icon, label, value, badge, tone }: { icon: ReactNode; label: string; value: ReactNode; badge: ReactNode; tone: Tone }) {
@@ -35,7 +36,8 @@ export function Dashboard() {
   const { state } = useApp();
   const [view, setView] = useState<"working" | "live">("working");
   const [log, setLog] = useState<string[]>([]);
-  const rooms = useRooms(state?.working.id);
+  const rooms = useRooms(state?.working.id ?? state?.last_working);
+  const lidar = useRelocAssist(!!(state?.job && !state.job.ended));       // live LiDAR around the robot during a trip
 
   useEffect(() => {
     const load = () => getJSON<{ lines: string[] }>("/api/log").then((d) => setLog(d.lines)).catch(() => {});
@@ -60,7 +62,7 @@ export function Dashboard() {
   const trip = state.trip && !state.trip.ended ? state.trip : null;
   const passed = state.readiness.filter((r) => r.ok).length;
   const pct = state.readiness.length ? (100 * passed) / state.readiness.length : 0;
-  const source = view === "live" && hasLive ? "live" : state.working.id;
+  const source = view === "live" && hasLive ? "live" : state.working.id ?? state.last_working;
 
   return (
     <>
@@ -163,6 +165,7 @@ export function Dashboard() {
               source={source}
               rooms={source === "live" ? [] : rooms}
               target={trip?.room}
+              scan={source !== "live" && lidar.overlay && !lidar.manual ? lidar.overlay : null}
               empty={
                 <Empty icon={<MapIcon className="h-6 w-6" />} title="No map to show">
                   Build one in Mapping, then set it as the working map.
@@ -179,7 +182,16 @@ export function Dashboard() {
             <dl className="divide-y divide-gray-100 dark:divide-gray-800">
               {(
                 [
-                  ["Robot API", state.api.ok ? <Badge tone="success" dot>Online</Badge> : <Badge tone="error" dot>{state.api.ok === false ? "Offline" : "…"}</Badge>],
+                  [
+                    "Robot API",
+                    state.api.ok ? (
+                      <Badge tone="success" dot>Online</Badge>
+                    ) : state.api.short ? (
+                      <Badge tone="warning" dot>Map service off</Badge>
+                    ) : (
+                      <Badge tone="error" dot>{state.api.ok === false ? "Offline" : "…"}</Badge>
+                    ),
+                  ],
                   ["Live state", <Badge tone={state.live.status === "online" ? "success" : "error"} dot>{state.live.status} · {state.live.channels} ch</Badge>],
                   ["Robot state", pretty(state.robot_state)],
                   ["Task state", pretty(state.main_state)],
@@ -195,7 +207,17 @@ export function Dashboard() {
                 </div>
               ))}
             </dl>
-            {state.api.ok === false && <p className="mt-3 break-words text-theme-xs text-error-600 dark:text-error-500">{state.api.error}</p>}
+            {state.api.ok === false &&
+              (state.api.short ? (
+                <div className="mt-3 rounded-lg bg-warning-50 p-3 text-theme-xs text-warning-700 dark:bg-warning-500/15 dark:text-orange-400">
+                  <p className="font-semibold">{state.api.short}</p>
+                  <p className="mt-1">{state.api.reason}</p>
+                  {state.api.hint && <p className="mt-1">{state.api.hint}</p>}
+                  <p className="mt-1 break-words opacity-70">{state.api.error}</p>
+                </div>
+              ) : (
+                <p className="mt-3 break-words text-theme-xs text-error-600 dark:text-error-500">{state.api.error}</p>
+              ))}
           </Card>
         </div>
 

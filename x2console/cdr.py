@@ -148,3 +148,77 @@ def compile(root_name, schema_text, schema_encoding="ros2msg"):
         return obj
 
     return lambda buf, offset=0: read_struct(_Reader(buf, offset), root)
+
+
+class _Writer:
+    """Little-endian CDR (encapsulation 0x0001), 8-byte maximum alignment - what ROS 2 Humble sends."""
+
+    def __init__(self):
+        self.buf = bytearray(b"\x00\x01\x00\x00")
+
+    def align(self, n):
+        n = min(n, 8)
+        r = (len(self.buf) - 4) % n
+        if r:
+            self.buf += b"\x00" * (n - r)
+
+    def prim(self, t, v):
+        if t == "string":
+            b = str("" if v is None else v).encode("utf-8")
+            self.align(4)
+            self.buf += struct.pack("<I", len(b) + 1) + b + b"\x00"
+            return
+        if t == "wstring":
+            raise ValueError("wstring fields are not supported for sending")
+        self.align(SIZE[t])
+        if t in ("float32", "float64"):
+            v = float(v or 0.0)
+        elif t == "bool":
+            v = bool(v)
+        else:
+            v = int(v or 0)
+        self.buf += struct.pack("<" + FMT[t], v)
+
+
+def compile_encoder(root_name, schema_text, schema_encoding="ros2msg"):
+    """The reverse of compile(): a function dict -> CDR bytes for this schema. Missing fields are sent as zero / empty."""
+    if schema_encoding and schema_encoding != "ros2msg":
+        raise ValueError(f"Schema encoding {schema_encoding} not supported (only ros2msg)")
+    root, defs = parse_schema(root_name, schema_text)
+    for name, fields in defs.items():
+        for _, t, _, _ in fields:
+            if not _is_prim(t):
+                _resolve(defs, t, name.split("/")[0])
+
+    def write_struct(w, name, value):
+        fields = defs.get(name) or BUILTIN.get(name)
+        if fields is None:
+            raise ValueError("Missing definition for " + name)
+        if not fields:
+            w.prim("uint8", 0)                            # empty struct: one dummy byte
+            return
+        pkg, value = name.split("/")[0], value or {}
+        for fname, t, arr, fixed in fields:
+            prim = _is_prim(t)
+            sub = None if prim else _resolve(defs, t, pkg)
+            v = value.get(fname)
+            if not arr:
+                w.prim(t, v) if prim else write_struct(w, sub, v)
+                continue
+            items = list(v or [])
+            if fixed >= 0:
+                items = (items + [None] * fixed)[:fixed]
+            else:
+                w.prim("uint32", len(items))
+            if t in ("uint8", "byte", "char") and isinstance(v, (bytes, bytearray)):
+                w.buf += bytes(v)[:fixed] if fixed >= 0 else bytes(v)
+                continue
+            for item in items:
+                w.prim(t, item) if prim else write_struct(w, sub, item)
+
+    def encode(value):
+        w = _Writer()
+        write_struct(w, root, value)
+        return bytes(w.buf)
+
+    return encode

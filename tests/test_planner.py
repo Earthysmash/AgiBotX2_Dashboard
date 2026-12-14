@@ -14,6 +14,7 @@ from PIL import Image, ImageDraw  # noqa: E402
 from x2console import navigator, planner, rooms  # noqa: E402
 from x2console.aimdk import ActivityLog  # noqa: E402
 from x2console.bridge import BridgeState  # noqa: E402
+from x2console.mapstore import MapStore  # noqa: E402
 from x2console.live import LiveState  # noqa: E402
 from x2console.robot import Robot  # noqa: E402
 
@@ -108,7 +109,8 @@ def make():
     tmp = Path(tempfile.mkdtemp())
     cfg = {"planner": "console", "plan_inflate_m": 0.45, "plan_via_max_m": 6.0, "read_only": False}
     api = FakeAPI()
-    robot = Robot(cfg, api, LiveState(), BridgeState(), rooms.Rooms(tmp / "rooms.json"))
+    robot = Robot(cfg, api, LiveState(), BridgeState(), rooms.Rooms(tmp / "rooms.json"),
+                  store=MapStore(tmp / "maps"))          # map copies go to the temp folder, not data\maps
     robot.working = "1"
     return cfg, api, robot, navigator.Navigator(cfg, api, robot)
 
@@ -140,6 +142,48 @@ async def scenarios():
     check("unknown start falls back to the robot planner", len(api.sent) == 1 and nav.public()["state"] == "done",
           str(api.sent))
 
+    # the robot's own SLAM pose (from the bridge) is the start: the console plans and sends via-points
+    import time as _t
+    cfg, api, robot, nav = make()
+    robot.bridge.slam_pose = {"x": start[0], "y": start[1], "yaw": start[2], "q": (0, 0, 0, 1), "at": _t.time()}
+    est = robot.pose_estimate()
+    check("the robot's SLAM pose is the planning start", est and est["source"] == "robot (SLAM)", str(est))
+    nav.start("trip", "A", [stopA])
+    await wait_done(nav)
+    leg = nav.public().get("leg") or {}
+    check("trip from the SLAM pose is planned on the PC (path + via-points)",
+          len(api.sent) >= 2 and len(leg.get("path") or []) > 2 and nav.public()["state"] == "done", f"{len(api.sent)} sent")
+
+    # the robot's own pose over MQTT (/loc_tele/current_pose) is the start when there is no bridge
+    cfg, api, robot, nav = make()
+    robot.live.robot_pose = {"x": start[0], "y": start[1], "yaw": start[2], "at": _t.time()}
+    robot.loc_running = False
+    check("MQTT pose not used while the robot's SLAM is not localizing", robot.pose_estimate() is None,
+          str(robot.pose_estimate()))
+    robot.loc_running = True
+    est = robot.pose_estimate()
+    check("MQTT pose is the planning start (no bridge)", est and est["source"] == "robot (SLAM, MQTT)"
+          and abs(est["x"] - start[0]) < 1e-9, str(est))
+    robot.live.robot_pose["at"] = _t.time() - 10
+    check("a stale MQTT pose is not used", robot.pose_estimate() is None, str(robot.pose_estimate()))
+    robot.live.robot_pose["at"] = _t.time()
+    leg = await nav.plan_to(stopA)
+    check("a start in open space gives no warning", not leg.get("warning") and leg["start_clearance"] >= 0.45,
+          str(leg.get("start_clearance")))
+    tight = (*m(80, 303), 0.0)                           # 0.2 m below the corridor's top wall
+    leg = await nav.plan_to(stopA, start={"x": tight[0], "y": tight[1], "yaw": 0.0, "source": "robot (SLAM, MQTT)"})
+    check("a start next to a wall warns before Go (the robot's planner refused such starts)",
+          leg.get("warning") and "from a wall or an unmapped part" in leg["warning"] and leg["start_clearance"] < 0.45,
+          str(leg.get("warning")))
+    cfg, api, robot, nav = make()
+    robot.set_pose(*tight, "set by operator")
+    api.fail_at = 1
+    nav.start("trip", "A", [stopA])
+    await wait_done(nav)
+    j = nav.public()
+    check("first leg fails from a tight start: the hint says to move the robot into the open room",
+          j["state"] == "failed" and "open room" in (j.get("hint") or ""), str(j.get("hint")))
+
     cfg, api, robot, nav = make()
     robot.set_pose(*start, "set by operator")
     api.fail_at = 2
@@ -154,7 +198,11 @@ async def scenarios():
     orig = api.navigation_state
     api.navigation_state = lambda task_id="0": (task_id, "RUNNING")
     nav.start("trip", "A", [stopA])
-    await asyncio.sleep(0.1)
+    for _ in range(200):                                 # until the first goal is out (planning takes a moment)
+        if api.sent:
+            break
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.05)
     nav.cancel()
     await asyncio.sleep(0.1)
     api.navigation_state = orig
@@ -183,5 +231,247 @@ async def scenarios():
 
 
 asyncio.run(scenarios())
+
+
+# ------------------------------------------------- a door narrower than the robot (Warehouse map, 2026-12-14)
+# 30 x 10 m. A 2 m corridor (y = 80..120 px) cut by a 0.2 m wall at x = 300..303 px with a 0.6 m gap (y = 94..105 px).
+DW, DH = 600, 200
+dimg = Image.new("L", (DW, DH), 255)
+dd = ImageDraw.Draw(dimg)
+dd.rectangle([40, 80, 560, 120], fill=FREE)
+dd.rectangle([38, 78, 562, 79], fill=WALL)
+dd.rectangle([38, 121, 562, 122], fill=WALL)
+dd.rectangle([300, 80, 303, 93], fill=WALL)
+dd.rectangle([300, 106, 303, 120], fill=WALL)
+dbuf = io.BytesIO()
+dimg.save(dbuf, format="PNG")
+DPNG = dbuf.getvalue()
+DMETA = {"w": DW, "h": DH, "res": float(RES), "ox": 0.0, "oy": float(DH)}
+DSTART, DGOAL = (2.5, 5.0, 0.0), (27.5, 5.0, 0.0)
+
+g45, g15 = planner.Grid(DPNG, DMETA, 0.45), planner.Grid(DPNG, DMETA, 0.15)
+try:
+    planner.plan(g45, DSTART, DGOAL)
+    check("a 0.6 m door is closed at 0.45 m clearance", False)
+except planner.PlanError as exc:
+    check("a 0.6 m door is closed at 0.45 m clearance", str(exc).startswith("No route"), str(exc))
+r15 = planner.plan(g15, DSTART, DGOAL, 2.0)
+gap = r15["narrowest"] or {}
+check("at 0.15 m the route goes through the door, and names it as the narrowest spot",
+      14.5 < gap.get("x", 0) < 15.7 and 0.45 <= gap.get("width", 0) <= 0.7, str(gap))
+check("gap width across the open corridor is about 2 m", 1.9 <= g15.gap_width(10.0, 5.0) <= 2.15, str(g15.gap_width(10.0, 5.0)))
+check("gap width in a wall is 0", g15.gap_width(15.05, 4.0) == 0.0)
+
+
+class DoorAPI(FakeAPI):
+    def __init__(self):
+        super().__init__()
+        self.states = None                                   # callable(task_id) -> state, else SUCCESS
+
+    def map_image(self, map_id):
+        return {"id": map_id, "name": "door", "png": DPNG, **DMETA}
+
+    def navigation_state(self, task_id="0"):
+        return task_id, (self.states(task_id) if self.states else "SUCCESS")
+
+
+def make_door(planner_mode="robot", inflate=0.45):
+    tmp = Path(tempfile.mkdtemp())
+    cfg = {"planner": planner_mode, "plan_inflate_m": inflate, "plan_via_max_m": 2.0, "read_only": False}
+    api = DoorAPI()
+    robot = Robot(cfg, api, LiveState(), BridgeState(), rooms.Rooms(tmp / "rooms.json"), store=MapStore(tmp / "maps"))
+    robot.working = "1"
+    return cfg, api, robot, navigator.Navigator(cfg, api, robot)
+
+
+async def door_scenarios():
+    import time as _t
+    stop = {"name": "Rest", "x": DGOAL[0], "y": DGOAL[1], "yaw": 0.0, "dwell": 0}
+
+    cfg, api, robot, nav = make_door("console", 0.15)
+    robot.set_pose(*DSTART, "set by operator")
+    leg = await nav.plan_to(stop)
+    check("a console route through a gap narrower than the robot warns before Go",
+          leg.get("narrow") and "gap only about" in (leg.get("warning") or ""), str(leg.get("warning")))
+    way = await nav.check_way(stop)
+    check("the way check finds the door and its width", way and way["narrow"] and 14.5 < way["narrow"]["x"] < 15.7, str(way))
+    way_back = await nav.check_way({"name": "Winter", "x": 8.0, "y": 5.0, "yaw": 0.0})
+    check("the way check is quiet when the robot fits", way_back == {"narrow": None, "closed": False, "warning": None}, str(way_back))
+
+    # robot plans: its planner refuses (FAILED) -> job failed, says where, no extra cancel (the robot ended the task)
+    cfg, api, robot, nav = make_door("robot")
+    robot.set_pose(*DSTART, "set by operator")
+    api.states = lambda tid: "FAILED"
+    nav.start("trip", "Rest", [stop])
+    await wait_done(nav)
+    j = nav.public()
+    check("robot refuses the goal: trip stopped and the reason names the gap",
+          j["state"] == "failed" and j["message"].startswith("Can't get to Rest") and "gap only about" in (j.get("reason") or "")
+          and j.get("blocked_at") and "Map that passage again" in (j.get("hint") or ""), f"{j['message']} | {j.get('reason')}")
+    check("no cancel after FAILED (the robot already stopped its task)", api.actions == [], str(api.actions))
+
+    # robot "running" but standing still -> STUCK: the console cancels the robot task and says so
+    old_stuck = navigator.STUCK_S
+    navigator.STUCK_S = 0.3
+    cfg, api, robot, nav = make_door("robot")
+    robot.loc_running = True
+    robot.live.robot_pose = {"x": 14.0, "y": 5.0, "yaw": 0.0, "at": _t.time()}
+    api.states = lambda tid: "RUNNING"
+    nav.start("trip", "Rest", [stop])
+    await wait_done(nav, timeout=5)
+    j = nav.public()
+    check("robot standing still while running: task cancelled and the trip stopped",
+          j["state"] == "failed" and api.actions == ["ActionCancel"] and "stood still" in (j.get("reason") or ""),
+          f"{j['state']} {api.actions} {j.get('reason')}")
+    check("the stuck message also names the gap ahead", "gap only about" in (j.get("reason") or "") and j.get("blocked_at"))
+
+    # a robot that keeps moving is never called stuck
+    navigator.STUCK_S = 0.05
+    cfg, api, robot, nav = make_door("robot")
+    robot.loc_running = True
+    robot.live.robot_pose = {"x": 3.0, "y": 5.0, "yaw": 0.0, "at": _t.time()}
+    calls = {"n": 0}
+
+    def moving(tid):
+        calls["n"] += 1
+        robot.live.robot_pose = {"x": 3.0 + 0.3 * calls["n"], "y": 5.0, "yaw": 0.0, "at": _t.time()}
+        return "SUCCESS" if calls["n"] > 30 else "RUNNING"
+    api.states = moving
+    nav.start("trip", "Rest", [{"name": "Winter", "x": 13.0, "y": 5.0, "yaw": 0.0, "dwell": 0}])
+    await wait_done(nav, timeout=5)
+    check("a moving robot is not stopped as stuck", nav.public()["state"] == "done" and api.actions == [],
+          f"{nav.public()['state']} {api.actions}")
+    navigator.STUCK_S = old_stuck
+
+    # a leg that never ends -> TIMEOUT now cancels the robot task too
+    old_to = navigator.NAV_TIMEOUT_S
+    navigator.NAV_TIMEOUT_S = 0.3
+    cfg, api, robot, nav = make_door("robot")
+    api.states = lambda tid: "RUNNING"
+    nav.start("trip", "Winter", [{"name": "Winter", "x": 13.0, "y": 5.0, "yaw": 0.0, "dwell": 0}])
+    await wait_done(nav, timeout=5)
+    j = nav.public()
+    check("a timed-out leg cancels the robot task", j["state"] == "failed" and api.actions == ["ActionCancel"]
+          and "did not arrive" in (j.get("reason") or ""), f"{api.actions} {j.get('reason')}")
+    navigator.NAV_TIMEOUT_S = old_to
+
+    # console plans with the default clearance: no route through the door -> nothing sent, the reason names the gap
+    cfg, api, robot, nav = make_door("console", 0.45)
+    robot.set_pose(*DSTART, "set by operator")
+    nav.start("trip", "Rest", [stop])
+    await wait_done(nav)
+    j = nav.public()
+    check("no console route: nothing sent, the trip stops and names the gap",
+          j["state"] == "failed" and api.sent == [] and "no route" in j["message"] and j.get("blocked_at")
+          and "gap only about" in (j.get("reason") or ""), f"{j['message']} | {j.get('reason')}")
+
+
+asyncio.run(door_scenarios())
+
+
+# ------------------------------------------------------------ virtual walls (drawn in the console, kept on the PC)
+# the L map's horizontal corridor spans y = 3.0 .. 5.0 m; a wall across it at x = 10 m
+FULL = [[10.0, 2.9], [10.0, 5.1]]
+PART = [[10.0, 2.9], [10.0, 3.9]]                           # leaves a 1.1 m opening at the top
+try:
+    planner.plan(planner.Grid(PNG, META, 0.3, walls=[FULL]), start, goal)
+    check("a virtual wall across the corridor closes it", False)
+except planner.PlanError as exc:
+    check("a virtual wall across the corridor closes it", str(exc).startswith("No route"), str(exc))
+gw = planner.Grid(PNG, META, 0.3, walls=[PART])
+rw = planner.plan(gw, start, goal, 2.0)
+crossing = [y for (x0, y0), (x1, y1) in zip(rw["path"], rw["path"][1:]) if min(x0, x1) <= 10.0 <= max(x0, x1) for y in [y0]]
+check("the route goes through the opening, clear of the wall", crossing and all(y > 3.9 + 0.25 for y in crossing), str(crossing))
+check("gap width counts the virtual wall", gw.gap_width(10.0, 4.45) < 1.2, str(gw.gap_width(10.0, 4.45)))
+
+store = rooms.Walls(Path(tempfile.mkdtemp()) / "walls.json")
+w1 = store.add("1", [[1, 1], [1, 1.01], [2, 1]])
+w2 = store.add("1", [[3, 3], [4, 4], [5, 3]])
+check("walls get names in order and repeated clicks are dropped",
+      w1["name"] == "Virtual wall 1" and w2["name"] == "Virtual wall 2" and len(w1["points"]) == 2, str((w1, w2)))
+for bad, why in (([[1, 1]], "one point"), ([[1, 1], [1, 1.02]], "two clicks on the same spot"), ([[1, "x"], [2, 2]], "not numbers")):
+    try:
+        store.add("1", bad)
+        check(f"wall refused: {why}", False)
+    except ValueError:
+        check(f"wall refused: {why}", True)
+store.rename("1", w1["id"], "Kitchen door")
+check("rename", [w["name"] for w in store.list("1")] == ["Kitchen door", "Virtual wall 2"])
+store.remove("1", w2["id"])
+check("delete", [w["id"] for w in store.list("1")] == [w1["id"]] and store.add("1", [[0, 0], [1, 0]])["name"] == "Virtual wall 1")   # renamed wall 1 freed the name
+
+
+async def wall_scenarios():
+    import time as _t
+    tmp = Path(tempfile.mkdtemp())
+    stopA = {"name": "A", "x": goal[0], "y": goal[1], "yaw": goal[2], "dwell": 0}
+
+    def make_w(mode, wall):
+        cfg, api, robot, nav = make()
+        cfg["planner"] = mode
+        nav.walls = rooms.Walls(tmp / f"w{_t.time_ns()}.json")
+        nav.walls.add("1", wall)
+        robot.set_pose(*start, "set by operator")
+        return cfg, api, robot, nav
+
+    # behind a wall: refused before anything is sent (robot plans and console plans)
+    for mode in ("robot", "console"):
+        cfg, api, robot, nav = make_w(mode, FULL)
+        nav.start("trip", "A", [stopA])
+        await wait_done(nav)
+        j = nav.public()
+        check(f"{mode} plans: a stop behind a virtual wall is refused, nothing sent",
+              j["state"] == "failed" and api.sent == [] and "behind a virtual wall" in j["message"], f"{j['message']} | {api.sent}")
+
+    # robot plans: its own route crosses the wall -> cancelled, and the job says which wall
+    cfg, api, robot, nav = make_w("robot", PART)
+
+    def running_with_route(task_id="0"):
+        robot.bridge.paths["/path"] = {"frame": "map", "pts": [(5.0, 3.4), (15.0, 3.4)], "at": _t.time()}
+        return task_id, "RUNNING"
+    api.navigation_state = running_with_route
+    nav.start("trip", "A", [stopA])
+    await wait_done(nav, timeout=5)
+    j = nav.public()
+    check("the robot's own route through a virtual wall: task cancelled, wall named",
+          j["state"] == "failed" and api.actions == ["ActionCancel"] and "crosses the virtual wall 'Virtual wall 1'" in (j.get("reason") or "")
+          and (j.get("wall_hit") or {}).get("how") == "route", f"{j.get('reason')} | {api.actions}")
+    check("the bridge was asked to follow the route topics", robot.bridge.paths_wanted_until > _t.time())
+
+    # a route that stays clear of the wall, or an old route from before the leg, does not stop the trip
+    cfg, api, robot, nav = make_w("robot", PART)
+    robot.bridge.paths["/path"] = {"frame": "map", "pts": [(5.0, 3.4), (15.0, 3.4)], "at": _t.time() - 60}
+    calls = {"n": 0}
+
+    def clear_route(task_id="0"):
+        calls["n"] += 1
+        robot.bridge.paths["/path_local"] = {"frame": "map", "pts": [(5.0, 4.5), (15.0, 4.5)], "at": _t.time()}
+        return task_id, "SUCCESS" if calls["n"] > 3 else "RUNNING"
+    api.navigation_state = clear_route
+    nav.start("trip", "A", [stopA])
+    await wait_done(nav, timeout=5)
+    check("a route through the opening (and an old crossing route) does not stop the trip",
+          nav.public()["state"] == "done" and api.actions == [], f"{nav.public()['state']} {nav.public().get('reason')}")
+
+    # the robot itself next to the wall -> cancelled
+    cfg, api, robot, nav = make_w("robot", PART)
+    robot.loc_running = True
+    robot.live.robot_pose = {"x": 10.2, "y": 3.4, "yaw": 0.0, "at": _t.time()}
+    api.navigation_state = lambda task_id="0": (task_id, "RUNNING")
+    nav.start("trip", "A", [stopA])
+    await wait_done(nav, timeout=5)
+    j = nav.public()
+    check("the robot at a virtual wall: task cancelled", j["state"] == "failed" and api.actions == ["ActionCancel"]
+          and (j.get("wall_hit") or {}).get("how") == "position", f"{j.get('reason')} | {api.actions}")
+
+    # console plans: the via-points go round the wall (no leg crosses it)
+    cfg, api, robot, nav = make_w("console", PART)
+    leg = await nav.plan_to(stopA)
+    pts = [start[:2]] + [v[:2] for v in leg["via"]]
+    check("console plans: no leg crosses the virtual wall",
+          not any(navigator.seg_cross(a, b, tuple(PART[0]), tuple(PART[1])) for a, b in zip(pts, pts[1:])), str(leg["via"]))
+
+
+asyncio.run(wall_scenarios())
 print(f"\n{sum(RESULTS)}/{len(RESULTS)} passed")
 sys.exit(0 if all(RESULTS) else 1)

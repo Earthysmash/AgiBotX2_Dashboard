@@ -47,6 +47,33 @@ def m_to_px(x, y, meta):
     return meta["ox"] + x * meta["res"], meta["oy"] - y * meta["res"]
 
 
+def content_box(png_bytes, margin_px):
+    """(u0, v0, u1, v1): the explored part of an AgiBot map (every pixel that is not unknown-white) plus a margin,
+    clamped to the image; the whole image when nothing is explored."""
+    lum = Image.open(io.BytesIO(png_bytes)).convert("L")
+    w, h = lum.size
+    box = lum.point(lambda v: 255 if v <= 250 else 0).getbbox()
+    if not box:
+        return 0, 0, w, h
+    u0, v0, u1, v1 = box
+    return max(0, u0 - margin_px), max(0, v0 - margin_px), min(w, u1 + margin_px), min(h, v1 + margin_px)
+
+
+def fit_meta(meta, box):
+    """Map metadata for the cropped view: same metres, pixels counted from the crop's corner."""
+    u0, v0, u1, v1 = box
+    return meta | {"w": u1 - u0, "h": v1 - v0, "ox": meta["ox"] - u0, "oy": meta["oy"] - v0,
+                   "crop": [u0, v0, u1, v1], "full_w": meta["w"], "full_h": meta["h"]}
+
+
+def reloc_pixel(x, y, meta):
+    """Map metres -> the whole map pixel (u, v) that the robot's /relocalization_pose takes, or None off the map.
+    The robot converts back with x = (u - origin_x) / res, y = (origin_y - v) / res (its map_manager log)."""
+    u, v = m_to_px(x, y, meta)
+    u, v = int(round(u)), int(round(v))
+    return (u, v) if 0 <= u < meta["w"] and 0 <= v < meta["h"] else None
+
+
 def _arrow(u, v, yaw, length, color, width):
     return (f'<line x1="{u:.1f}" y1="{v:.1f}" x2="{u + math.cos(yaw) * length:.1f}" y2="{v - math.sin(yaw) * length:.1f}" '
             f'stroke="{color}" stroke-width="{width}" stroke-linecap="round"/>')

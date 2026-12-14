@@ -2,6 +2,8 @@
 
 - The map PNG (white = unexplored, light grey = free, grey = wall) becomes a 0.1 m grid. Walls AND unexplored
   cells are blocked, then inflated by the robot radius + margin (X2 footprint radius about 0.39 m).
+- Virtual walls (lines drawn in the console, rooms.Walls) are blocked like real walls, so routes keep the same
+  clearance from them.
 - A* (8-connected, octile) with an extra cost near walls, so routes keep to the middle of corridors.
 - The path is pulled tight into a few straight legs and turned into via-points (x, y, heading). The console sends
   them one by one to the robot's own navigation (PlanningNaviToPose2D), which still avoids people and obstacles
@@ -27,10 +29,12 @@ class PlanError(Exception):
 
 
 class Grid:
-    def __init__(self, png, meta, inflate_m=0.45, prefer_m=1.0):
+    def __init__(self, png, meta, inflate_m=0.45, prefer_m=1.0, walls=None):
         self.meta = meta
+        self.walls = [[tuple(p) for p in line] for line in walls or []]   # virtual walls: polylines in map metres
         self.f = f = max(1, round(meta["res"] * CELL_M))          # map pixels per cell (2 on the X2: 20 px/m)
         lum = Image.open(io.BytesIO(png)).convert("L")
+        self.lum = lum                                              # full resolution, to measure real gap widths
         wall = lum.point(lambda v: 255 if v <= 205 else 0)          # same thresholds as mapview.recolor
         unknown = lum.point(lambda v: 255 if v > 250 else 0)
         if f > 1:
@@ -39,6 +43,17 @@ class Grid:
         wb, ub = wall.tobytes(), unknown.tobytes()
         n = self.w * self.h
         blocked = [wb[i] > 0 or ub[i] > 127 for i in range(n)]
+        self._wall_px = set()                                       # virtual walls at full resolution (gap_width)
+        for line in self.walls:
+            for (x0, y0), (x1, y1) in zip(line, line[1:]):
+                (u0, v0), (u1, v1) = m_to_px(x0, y0, meta), m_to_px(x1, y1, meta)
+                k_max = max(1, int(math.hypot(u1 - u0, v1 - v0) * 2) + 1)    # every half pixel
+                for k in range(k_max + 1):
+                    u, v = int(u0 + (u1 - u0) * k / k_max), int(v0 + (v1 - v0) * k / k_max)
+                    self._wall_px.update(((u, v), (u + 1, v), (u, v + 1)))       # 2 px thick: no ray slips through
+                    cx, cy = u // self.f, v // self.f
+                    if 0 <= cx < self.w and 0 <= cy < self.h:
+                        blocked[cy * self.w + cx] = True
         self.dist = self._distance(blocked)                         # metres to the nearest blocked cell
         self.inflate_m, self.prefer_m = inflate_m, max(prefer_m, inflate_m + CELL_M)
         span = self.prefer_m - inflate_m
@@ -95,6 +110,64 @@ class Grid:
 
     def inside(self, cx, cy):
         return 0 <= cx < self.w and 0 <= cy < self.h
+
+    def gap_width(self, x, y, max_m=5.0):
+        """Narrowest free span (metres) through (x, y) on the full-resolution map, over rays every 3 degrees.
+        Walls and unexplored pixels close it. The 0.1 m grid rounds narrow passages down; this is the real width."""
+        u0, v0 = m_to_px(x, y, self.meta)
+        px, (w, h) = self.lum.load(), self.lum.size
+        res = self.meta["res"]
+        reach = int(max_m * res / 2) + 1
+
+        walls = self._wall_px
+
+        def free(u, v):
+            ui, vi = int(u), int(v)
+            return 0 <= ui < w and 0 <= vi < h and 205 < px[ui, vi] <= 250 and (ui, vi) not in walls
+
+        if not free(u0, v0):                                        # a grid cell centre can sit on a stray pixel
+            near = [(u0 + du, v0 + dv) for du in (-1, 0, 1) for dv in (-1, 0, 1) if free(u0 + du, v0 + dv)]
+            if not near:
+                return 0.0
+            u0, v0 = near[0]
+        best = None
+        for deg in range(0, 180, 3):
+            a = math.radians(deg)
+            du, dv = math.cos(a), math.sin(a)
+            n = 1                                                   # the centre pixel
+            for s in (1, -1):
+                k = 1
+                while k < reach and free(u0 + s * k * du, v0 + s * k * dv):
+                    k += 1
+                n += k - 1
+            best = n if best is None else min(best, n)
+        return round(best / res, 2)
+
+    def narrowest(self, cells, skip_m=0.6, near_m=0.15, most=60):
+        """The tightest spot along a route of grid cells, away from both ends (the robot may stand or stop near a
+        wall there): {"x", "y", "clearance": grid distance to the nearest wall, "width": real gap width}. None if short.
+        The real width is measured at every cell about as tight as the tightest one (the grid alone can point a cell
+        beside the real gap) and the smallest wins."""
+        pts = [self.to_m(*c) for c in cells]
+        along = [0.0]
+        for a, b in zip(pts, pts[1:]):
+            along.append(along[-1] + math.hypot(b[0] - a[0], b[1] - a[1]))
+        cand = [(self.dist[cy * self.w + cx], i) for i, (cx, cy) in enumerate(cells)
+                if along[i] >= skip_m and along[-1] - along[i] >= skip_m]
+        if not cand:
+            return None
+        dmin = min(d for d, _ in cand)
+        tight = [(d, i) for d, i in cand if d <= dmin + near_m]
+        tight = tight[::max(1, math.ceil(len(tight) / most))]      # a long tight corridor: sample it
+        best = None
+        for d, i in tight:
+            wd = self.gap_width(*pts[i])
+            if wd > 0 and (best is None or wd < best[0]):
+                best = (wd, d, i)
+        if best is None:
+            return None
+        x, y = pts[best[2]]
+        return {"x": round(x, 2), "y": round(y, 2), "clearance": round(best[1], 2), "width": best[0]}
 
     def free(self, cx, cy):
         return self.inside(cx, cy) and self.cost[cy * self.w + cx] != LETHAL
@@ -224,4 +297,5 @@ def plan(grid: Grid, start, goal, via_max_m=10.0, via_min_m=1.0):
     length = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(path, path[1:]))
     step = max(1, len(path) // 400)
     return {"path": [(round(x, 2), round(y, 2)) for x, y in path[::step] + [path[-1]]],
-            "via": out, "length": round(length, 2), "snapped_start": s2 != sc, "snapped_goal": g2 != gc}
+            "via": out, "length": round(length, 2), "snapped_start": s2 != sc, "snapped_goal": g2 != gc,
+            "start_clearance": round(grid.dist[sc[1] * grid.w + sc[0]], 2), "narrowest": grid.narrowest(cells)}

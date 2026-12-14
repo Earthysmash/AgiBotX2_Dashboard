@@ -1,10 +1,12 @@
-import { Check, Eye, LocateFixed, Map as MapIcon, Play, Save, Square, Star, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Check, Eye, FileUp, LocateFixed, Map as MapIcon, Play, Save, Square, Star, Trash2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { send } from "../api";
 import { LEGEND, Legend, MapView } from "../components/MapView";
-import { Badge, Button, Card, CardHeader, Empty, IconButton, Input, Label, PageHeader } from "../components/ui";
-import { useApp } from "../context";
+import { Alert, Badge, Button, Card, CardHeader, Empty, IconButton, Input, Label, PageHeader } from "../components/ui";
+import { errorToast, useApp } from "../context";
 import { cx, fmtSecs, pretty } from "../util";
 import { useRooms } from "../actions";
+import { RelocPanel, useRelocAssist } from "./RelocAssist";
 
 type Step = "prepare" | "walk" | "save" | "use" | "reloc" | "done";
 const STEPS: { id: Step; title: string; hint: string }[] = [
@@ -59,10 +61,13 @@ export function Mapping() {
   }, [reloc?.result, step, setStep]);
 
   const working = state?.working.id ?? null;
-  const source = state?.realtime ? "live" : viewing ?? savedId ?? working;
+  const source = state?.realtime ? "live" : viewing ?? savedId ?? working ?? state?.last_working ?? null;
+  const fileRef = useRef<HTMLInputElement>(null);
+  const assist = useRelocAssist(step === "reloc");
   const rooms = useRooms(source !== "live" ? source : null);
   if (!state) return <PageHeader title="Mapping" />;
-  const nameOf = (id: string | null) => state.maps.find((m) => m.id === id)?.name ?? id ?? "";
+  const nameOf = (id: string | null) =>
+    state.maps.find((m) => m.id === id)?.name ?? state.saved_maps.find((m) => m.id === id)?.name ?? id ?? "";
 
   const startMapping = async () => {
     if (!(await confirm({ title: "Start mapping?", lines: ["The robot's SLAM starts building a new map.", "Keep an operator and the emergency stop ready."], ok: "Start mapping" }))) return;
@@ -98,6 +103,30 @@ export function Mapping() {
     if (!(await confirm({ title: `Relocalize on "${nameOf(mid)}"?`, lines: ["The robot searches for its position on the working map.", "Keep it standing still inside the mapped area, ideally near where mapping started."], ok: "Relocalize" }))) return;
     if (await run("relocalize", { map_id: mid })) setStep("reloc");
   };
+  // a map from files: its PNG and JSON (as saved in data\maps or C:\X2\maps)
+  const importMap = async (files: FileList | null) => {
+    const list = Array.from(files ?? []);
+    const png = list.find((f) => /\.png$/i.test(f.name));
+    const json = list.find((f) => /\.json$/i.test(f.name));
+    if (!png || !json)
+      return notify("warning", { title: "Pick two files", reason: "A map is its PNG image and its JSON together.", hint: "Select both, e.g. receptiontest_1795159381815.png and .json." });
+    try {
+      const info = JSON.parse((await json.text()).replace(/^\uFEFF/, ""));
+      const dataUrl: string = await new Promise((ok, bad) => {
+        const r = new FileReader();
+        r.onload = () => ok(String(r.result));
+        r.onerror = () => bad(r.error);
+        r.readAsDataURL(png);
+      });
+      const r = await send("POST", "/api/maps/import", { png_b64: dataUrl, info });
+      notify("success", { title: r.message, reason: "Saved on this PC. It shows on the map; the robot itself only navigates on maps its map service has." });
+      setViewing(String(r.map_id));
+    } catch (e) {
+      notify("error", errorToast(e, "Couldn't import the map"));
+    }
+    if (fileRef.current) fileRef.current.value = "";
+  };
+
   const stopReloc = async () => {
     if (await confirm({ title: "Stop relocalization?", ok: "Stop" })) await run("stop-reloc");
   };
@@ -227,7 +256,15 @@ export function Mapping() {
                     <div className="mb-2 flex items-center justify-between text-sm">
                       <span className="font-medium text-gray-800 dark:text-white/90">{reloc.name}</span>
                       <Badge tone={relocRunning ? "primary" : reloc.result === "success" ? "success" : "warning"}>
-                        {relocRunning ? `Searching ${fmtSecs(reloc.elapsed)}` : reloc.result === "success" ? `Localized in ${fmtSecs(reloc.elapsed)}` : reloc.result === "timeout" ? "Not confirmed" : "Stopped"}
+                        {relocRunning
+                          ? `Searching ${fmtSecs(reloc.elapsed)}`
+                          : reloc.result === "success"
+                            ? reloc.how === "slam"
+                              ? `Robot's SLAM found itself in ${fmtSecs(reloc.elapsed)}`
+                              : `Localized in ${fmtSecs(reloc.elapsed)}`
+                            : reloc.result === "timeout"
+                              ? "Not found in 1 min"
+                              : "Stopped"}
                       </Badge>
                     </div>
                     <div className="h-2 overflow-hidden rounded-full bg-gray-200 dark:bg-gray-800">
@@ -236,7 +273,7 @@ export function Mapping() {
                         style={{ width: `${reloc.result === "success" ? 100 : Math.min(100, (100 * reloc.elapsed) / state.reloc_timeout)}%` }}
                       />
                     </div>
-                    {reloc.result === "timeout" && <p className="mt-2 text-theme-xs text-gray-500 dark:text-gray-400">Check the robot stands still in the mapped area, then try again.</p>}
+
                   </div>
                 )}
                 <div className="flex justify-end gap-3">
@@ -249,9 +286,26 @@ export function Mapping() {
                     <LocateFixed className="h-4 w-4" /> Relocalize
                   </Button>
                 </div>
+                <RelocPanel a={assist} timedOut={reloc?.result === "timeout"} slamRunning={state?.loc_running ?? null} />
               </>
             )}
-            {step === "done" && (
+            {step === "done" && !(working && state?.localized.id === working) && (
+              <>
+                <CardHeader title="Done" subtitle="The map is set, but the robot doesn't know where it is" right={<Badge tone="warning">Not localized</Badge>} />
+                <Alert variant="warning" title="Not localized" className="mb-6">
+                  {state?.localized.text || "The robot is not localized on the working map."}
+                </Alert>
+                <div className="flex justify-end gap-3">
+                  <Button variant="outline" onClick={() => setStep("prepare")}>
+                    Start over
+                  </Button>
+                  <Button onClick={() => setStep("reloc")}>
+                    <LocateFixed className="h-4 w-4" /> Back to Relocalize
+                  </Button>
+                </div>
+              </>
+            )}
+            {step === "done" && working && state?.localized.id === working && (
               <>
                 <CardHeader title="Done" subtitle="The robot is localized on the working map" right={<Badge tone="success">Ready</Badge>} />
                 <p className="mb-6 text-sm text-gray-600 dark:text-gray-400">Add rooms and guide visitors in Reception.</p>
@@ -268,9 +322,22 @@ export function Mapping() {
           </Card>
 
           <Card className="overflow-hidden px-4 pb-3 pt-4 sm:px-6">
-            <CardHeader title="Map library" subtitle={`${state.maps.length} map${state.maps.length === 1 ? "" : "s"} stored on the robot`} />
+            <CardHeader
+              title="Map library"
+              subtitle={`${state.maps.length} map${state.maps.length === 1 ? "" : "s"} stored on the robot`}
+              right={
+                <>
+                  <input ref={fileRef} type="file" accept=".png,.json" multiple className="hidden" onChange={(e) => importMap(e.target.files)} />
+                  <Button size="sm" variant="outline" onClick={() => fileRef.current?.click()}>
+                    <FileUp className="h-4 w-4" /> Import map
+                  </Button>
+                </>
+              }
+            />
             {state.maps.length === 0 ? (
-              <p className="py-6 text-center text-sm text-gray-500 dark:text-gray-400">No maps stored on the robot</p>
+              <p className="py-6 text-center text-sm text-gray-500 dark:text-gray-400">
+                {state.api.short ? "The robot's map service is not answering - the copies saved on this PC are below." : "No maps stored on the robot"}
+              </p>
             ) : (
               <table className="min-w-full">
                 <thead className="border-y border-gray-100 dark:border-gray-800">
@@ -315,6 +382,27 @@ export function Mapping() {
                 </tbody>
               </table>
             )}
+            {state.saved_maps.length > 0 && (
+              <div className="mt-5 border-t border-gray-100 pt-4 dark:border-gray-800">
+                <p className="mb-2 text-theme-xs font-medium uppercase text-gray-400">Saved on this PC</p>
+                <ul className="divide-y divide-gray-100 dark:divide-gray-800">
+                  {state.saved_maps.map((m) => (
+                    <li key={m.id} className={cx("flex items-center justify-between gap-3 py-2.5", source === m.id && "bg-brand-25 dark:bg-brand-500/[0.06]")}>
+                      <span className="min-w-0">
+                        <span className="block truncate text-theme-sm font-medium text-gray-800 dark:text-white/90">{m.name}</span>
+                        <span className="text-theme-xs text-gray-500 dark:text-gray-400">
+                          ID {m.id} · {m.source === "robot" ? "copy from the robot" : "imported"}
+                          {m.saved_at ? ` · ${new Date(m.saved_at * 1000).toLocaleString()}` : ""}
+                        </span>
+                      </span>
+                      <IconButton title="Show on the map" onClick={() => setViewing(m.id)}>
+                        <Eye className="h-4 w-4" />
+                      </IconButton>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </Card>
         </div>
 
@@ -329,6 +417,9 @@ export function Mapping() {
               source={source}
               rooms={rooms}
               maxH="70vh"
+              scan={step === "reloc" && source === working ? assist.overlay : null}
+              picking={step === "reloc" && source === working && !!assist.scan?.points.length}
+              onPose={assist.pick}
               empty={
                 <Empty icon={<MapIcon className="h-6 w-6" />} title="No map yet">
                   Start mapping, or pick a map from the library.
@@ -340,7 +431,15 @@ export function Mapping() {
                 </p>
               )}
             />
-            <Legend items={source === "live" ? [LEGEND.robot, LEGEND.path, LEGEND.points, LEGEND.origin] : [LEGEND.robot, LEGEND.room, LEGEND.origin]} />
+            <Legend
+              items={
+                source === "live"
+                  ? [LEGEND.robot, LEGEND.path, LEGEND.points, LEGEND.origin]
+                  : step === "reloc" && source === working
+                    ? [LEGEND.scan, LEGEND.estimate, LEGEND.manual, LEGEND.origin]
+                    : [LEGEND.robot, LEGEND.room, LEGEND.origin]
+              }
+            />
           </Card>
         </div>
       </div>

@@ -1,5 +1,6 @@
-"""Waypoints ("rooms") and tours, stored on the PC per map. Nothing is written to the robot."""
+"""Waypoints ("rooms"), tours and virtual walls, stored on the PC per map. Nothing is written to the robot."""
 import json
+import math
 import threading
 from pathlib import Path
 
@@ -87,4 +88,75 @@ class Routes(_Store):
     def remove(self, map_id, name):
         with self.lock:
             self.data[str(map_id)] = [r for r in self.data.get(str(map_id), []) if r["name"] != name]
+            self._save()
+
+
+class Walls(_Store):
+    """Virtual walls: {id, name, points: [[x, y], ...]} in map metres. Routes the console plans never cross them, a trip
+    to a waypoint behind one is refused, and a trip is stopped when the robot's own route or position reaches one
+    (navigator.py). Kept on this PC: the robot's navigation does not know them."""
+
+    MAX_POINTS = 60
+
+    @staticmethod
+    def clean_points(points):
+        try:
+            pts = [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in points]
+        except (TypeError, ValueError, IndexError, KeyError) as exc:
+            raise ValueError("Virtual wall points must be [x, y] pairs in metres") from exc
+        if not all(math.isfinite(v) and abs(v) < 10000 for p in pts for v in p):
+            raise ValueError("Virtual wall points must be finite numbers")
+        out = []
+        for p in pts:                                   # drop repeated clicks on the same spot
+            if not out or math.hypot(p[0] - out[-1][0], p[1] - out[-1][1]) >= 0.05:
+                out.append(p)
+        if len(out) < 2:
+            raise ValueError("A virtual wall needs at least 2 points, 5 cm or more apart")
+        if len(out) > Walls.MAX_POINTS:
+            raise ValueError(f"A virtual wall can have at most {Walls.MAX_POINTS} corners")
+        return out
+
+    @staticmethod
+    def _name(name, walls, skip_id=None):
+        name = (name or "").strip()
+        if len(name) > 40:
+            raise ValueError("Virtual wall name: at most 40 characters")
+        if not name:                                    # "Virtual wall 1", or the lowest number not in use
+            used = {w["name"] for w in walls}
+            n = 1
+            while f"Virtual wall {n}" in used:
+                n += 1
+            name = f"Virtual wall {n}"
+        if any(w["name"] == name and w["id"] != skip_id for w in walls):
+            raise ValueError(f"A virtual wall named '{name}' already exists on this map")
+        return name
+
+    def add(self, map_id, points, name=""):
+        pts = self.clean_points(points)
+        with self.lock:
+            walls = self.data.setdefault(str(map_id), [])
+            wall = {"id": max((w["id"] for w in walls), default=0) + 1, "name": self._name(name, walls), "points": pts}
+            walls.append(wall)
+            self._save()
+            return json.loads(json.dumps(wall))
+
+    def rename(self, map_id, wall_id, name):
+        with self.lock:
+            walls = self.data.get(str(map_id), [])
+            for w in walls:
+                if w["id"] == int(wall_id):
+                    if not (name or "").strip():
+                        raise ValueError("Virtual wall name is empty")
+                    w["name"] = self._name(name, walls, skip_id=w["id"])
+                    self._save()
+                    return w["name"]
+        raise ValueError(f"No virtual wall {wall_id} on this map")
+
+    def remove(self, map_id, wall_id):
+        with self.lock:
+            walls = self.data.get(str(map_id), [])
+            keep = [w for w in walls if w["id"] != int(wall_id)]
+            if len(keep) == len(walls):
+                raise ValueError(f"No virtual wall {wall_id} on this map")
+            self.data[str(map_id)] = keep
             self._save()

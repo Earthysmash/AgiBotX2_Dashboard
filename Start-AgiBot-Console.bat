@@ -1,14 +1,14 @@
 @echo off
-rem X2 Reception Console - double-click to start. First run installs Python packages (needs internet once).
+rem AgiBot Console (X2 Ultra + D1 EDU) - double-click to start. First run installs Python packages (needs internet once).
 cd /d "%~dp0"
-title X2 Reception Console
+title AgiBot Console
 if not exist ".venv\Scripts\python.exe" (
     echo First run: creating the Python environment ...
     python -m venv .venv || goto :nopython
     ".venv\Scripts\python.exe" -m pip install --upgrade pip
     ".venv\Scripts\python.exe" -m pip install -r requirements.txt || goto :pipfail
 )
-echo Starting X2 Reception Console ... (close this window to stop it)
+echo Starting AgiBot Console ... (close this window to stop it)
 ".venv\Scripts\python.exe" run.py %*
 pause
 exit /b

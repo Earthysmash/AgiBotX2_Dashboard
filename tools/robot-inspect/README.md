@@ -12,6 +12,8 @@ Every script only lists, reads or subscribes — nothing is written, started, st
 | `inspect4.sh` / `probe4.py` | Navigation processes, planner/controller config files, ROS parameters (list/get only) |
 | `inspect5.sh`, `inspect6.sh` | Which navigation config and behaviour tree the X2 loads (`vectorflux`) |
 | `inspect7.sh` | Uptime, ports, map/SLAM processes, recent nav log errors |
+| `inspect9.sh` | Run on soc1: uptime, ports, map/SLAM/perception processes, the system mode (`/aima/sm/system_state`) and module states (`/aima/sm/monitor_info`), one message each, plus recent nav log errors |
+| `inspect10.sh` | Run on soc1: the map manager's license error in full, which boots it happened in, license lines of other modules, license file names/dates (contents not read), software version files |
 | `inspect8.sh` / `probe8.py` | Protobuf definitions compiled into the robot software (relocalize-with-pose, current pose, navigation) — **not run yet** |
 | `getter-probe.ps1` | Which HTTP port serves each AimDK *getter* (Get… calls only) |
 | `mqtt_probe.py` | Subscribes to the robot's MQTT (`/channel/#`) and saves samples |
