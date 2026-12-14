@@ -468,6 +468,7 @@ async def fake_call(state, name, req, timeout=6.0):
     return {"reponse": {"status": {"value": 1}}, "audio_volume": req["audio_volume"]}
 
 
+srv.MODEL_BUNDLE = config.DATA_DIR / "no-bundle"          # leave the repository's own URDF out of these checks
 st, jd0 = request("GET", "/api/joints")
 check("no URDF on this PC: no figure", st == 200 and jd0["model"] is None, str(jd0.get("model")))
 (config.DATA_DIR / "robot_model" / "pkg").mkdir(parents=True, exist_ok=True)
@@ -500,6 +501,18 @@ st, urdf_txt = raw("/api/robot-model/pkg/x2_ultra.urdf")
 check("the 3D view gets the URDF from this PC", st == 200 and b"left_knee" in urdf_txt, str(urdf_txt)[:80])
 st, stl = raw("/api/robot-model/pkg/meshes/a%20link.STL")
 check("and its meshes (names with spaces too)", st == 200 and stl.startswith(b"solid"), str(st))
+# the repository's URDF package is used when this PC has no copy from the robot; a copy in data/ wins
+_bundle = config.DATA_DIR / "bundle"
+(_bundle / "pkgB").mkdir(parents=True, exist_ok=True)
+(_bundle / "pkgB" / "x2_ultra.urdf").write_text('<robot name="bundled"><link name="base"/></robot>', encoding="utf-8")
+srv.MODEL_BUNDLE = _bundle
+check("a copy from the robot (data/robot_model) wins over the repository's", request("GET", "/api/joints")[1]["model"]["name"] == "t")
+(config.DATA_DIR / "robot_model").rename(config.DATA_DIR / "robot_model_off")
+_fig = request("GET", "/api/joints")[1].get("model") or {}
+check("without one, the repository's URDF package is used", _fig.get("name") == "bundled"
+      and _fig.get("url") == "/api/robot-model/pkgB/x2_ultra.urdf" and raw(_fig.get("url") or "/")[0] == 200, str(_fig)[:160])
+(config.DATA_DIR / "robot_model_off").rename(config.DATA_DIR / "robot_model")
+srv.MODEL_BUNDLE = config.DATA_DIR / "no-bundle"
 for bad in ("/api/robot-model/pkg/notes.txt", "/api/robot-model/../config.json", "/api/robot-model/pkg/%2e%2e/%2e%2e/config.json",
             "/api/robot-model/pkg/..%5C..%5Cconfig.json", "/api/robot-model/pkg/nothing.urdf"):
     st, body = raw(bad)

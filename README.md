@@ -99,7 +99,9 @@
 | สถานะสด (MQTT, subscribe อย่างเดียว) | `10.0.1.40:1883` |
 | กล้อง/LiDAR (ไม่บังคับ, Foxglove bridge) | `ws://10.0.1.41:8765` |
 
-ข้อมูลบน PC (ไม่อยู่ใน git): waypoint `data/rooms.json`, ทัวร์ `data/routes.json`, ตั้งค่า `data/config.json`, log คำสั่ง `data/activity.log` — ไม่ได้เขียนอะไรลงหุ่น
+ข้อมูลบน PC (ไม่อยู่ใน git): waypoint `data/rooms.json`, ทัวร์ `data/routes.json`, virtual wall `data/walls.json`, ตั้งค่า `data/config.json`, log คำสั่ง `data/activity.log` — ไม่ได้เขียนอะไรลงหุ่น
+
+โมเดลหุ่นสำหรับหน้า Joints (URDF + mesh) อยู่ใน `robot_model/X2_URDF-v1.3.0` คือแพ็กเกจ `x2_description` v1.3.0 ที่คัดลอกจากหุ่น (license MIT ตาม `package.xml`) — ถ้ามีสำเนาจากหุ่นใน `data/robot_model` จะใช้ตัวนั้นก่อน
 
 ## สิ่งที่ยังไม่ได้ยืนยันกับหุ่นจริง
 
@@ -136,6 +138,7 @@ d1/                    โปรเจกต์ D1 EDU เดิม (live_demo.p
 web/                   React + Tailwind (src) และ dist ที่ build แล้ว
 tests/                 เทสต์ + demo_server
 tools/robot-inspect/   script ตรวจหุ่นแบบอ่านอย่างเดียว (ผลลัพธ์ไม่ขึ้น git)
+robot_model/           URDF + mesh ของ X2 (x2_description v1.3.0, MIT) สำหรับหน้า Joints
 ```
 
 ## แก้หน้าเว็บ (ต้องมี Node.js เฉพาะเครื่องที่แก้)

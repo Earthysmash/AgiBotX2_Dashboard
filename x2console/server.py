@@ -119,6 +119,14 @@ async def probe_links(out, every=10.0, wifi=None):
             wifi.update(await pc_wifi())
         await asyncio.sleep(every)
 FIT_MARGIN_M = 1.5            # metres kept around the explored area when a map is shown cropped (?fit=1)
+# The X2's URDF package (x2_description v1.3.0 from the robot, MIT per its package.xml) ships in the repository, so
+# the Joints page has the robot model without copying it from the robot. A copy in data/robot_model wins.
+MODEL_BUNDLE = config.APP_DIR / "robot_model"
+
+
+def model_roots():
+    """Where the robot's URDF package is looked for, in order: this PC's copy from the robot, then the repository's."""
+    return [config.DATA_DIR / "robot_model", MODEL_BUNDLE]
 
 
 class ApiError(Exception):
@@ -883,13 +891,14 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
 
     @app.get("/api/robot-model/{path:path}")
     def robot_model_file(path: str):
-        """The robot's URDF and its meshes, from this PC's copy (data/robot_model), for the Joints page 3D view.
-        Only files inside that folder, only model types; nothing from the robot."""
-        root = (config.DATA_DIR / "robot_model").resolve()
-        f = (root / path).resolve()
-        if root not in f.parents or not f.is_file() or f.suffix.lower() not in MODEL_TYPES:
-            raise ApiError(404, "No such robot model file on this PC")
-        return FileResponse(f, media_type=MODEL_TYPES[f.suffix.lower()], headers={"Cache-Control": "max-age=3600"})
+        """The robot's URDF and its meshes for the Joints page 3D view: this PC's copy (data/robot_model) first, then
+        the repository's. Only files inside those folders, only model types; nothing from the robot."""
+        for root in model_roots():
+            root = root.resolve()
+            f = (root / path).resolve()
+            if root in f.parents and f.is_file() and f.suffix.lower() in MODEL_TYPES:
+                return FileResponse(f, media_type=MODEL_TYPES[f.suffix.lower()], headers={"Cache-Control": "max-age=3600"})
+        raise ApiError(404, "No such robot model file on this PC")
 
     @app.get("/api/joints")
     def joints():
@@ -903,11 +912,15 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
                 "model": model_figure(b.joints)}
 
     def model_figure(groups):
-        """Where each joint is now, from the robot's URDF (data/robot_model) and its joint angles; None without a URDF."""
-        try:
-            found = robotmodel.load(config.DATA_DIR / "robot_model")
-        except (OSError, ValueError, ET.ParseError):
-            return None
+        """Where each joint is now, from the robot's URDF (model_roots) and its joint angles; None without a URDF."""
+        found = root = None
+        for root in model_roots():
+            try:
+                found = robotmodel.load(root)
+            except (OSError, ValueError, ET.ParseError):
+                found = None
+            if found:
+                break
         if not found:
             return None
         path, model = found
@@ -915,7 +928,7 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
         p = model.pose(q)
         r3 = lambda v: [round(x, 3) for x in v]                    # noqa: E731
         try:                                                        # the 3D view loads the URDF and its meshes from here
-            rel = path.resolve().relative_to((config.DATA_DIR / "robot_model").resolve()).as_posix()
+            rel = path.resolve().relative_to(root.resolve()).as_posix()
             url = "/api/robot-model/" + "/".join(quote(part) for part in rel.split("/"))
         except ValueError:
             url = None
