@@ -1,18 +1,32 @@
 import { MessageSquareText, Mic, Save, Sparkles } from "lucide-react";
 import { useEffect, useState } from "react";
 import { getJSON, send } from "../api";
-import { Alert, Badge, Button, Card, CardHeader, Empty, Input, Label, PageHeader, Toggle } from "../components/ui";
+import { Alert, Badge, Button, Card, CardHeader, Empty, Input, Label, PageHeader, Toggle, type Tone } from "../components/ui";
 import { errorToast, useApp } from "../context";
+import { GreetCameras } from "./GreetCameras";
+import { VoiceTest } from "./VoiceTest";
 
 type Switches = { voice: boolean; speak: boolean; greet: boolean };
-type Replies = Record<"go" | "during" | "arrive" | "unknown" | "busy" | "greet", string>;
+type Replies = Record<"confirm" | "go" | "during" | "arrive" | "unknown" | "busy" | "greet" | "greet_colour", string>;
+type Live = {
+  state: "off" | "waiting" | "listening" | "error"; detail: string; heard_at: number | null; dialog: "idle" | "confirming"; room: string | null;
+  waiting_s: number | null; dropped: number; skipped?: Record<string, number>; walking?: boolean;
+  greet?: {
+    state: "off" | "waiting" | "watching" | "error"; detail: string; people: number; reason: string; greeted_hour: number;
+    nearest: { distance_m: number; yaw: number } | null; last_greet: number | null; last_line?: string; gesture_note?: string;
+  };
+};
 type AssistantData = {
   switches: Switches;
   replies: Replies;
   map_id: string | null;
   map_name: string;
   rooms: { name: string; phrases: string[] }[];
-  robot_link: boolean;
+  links: Switches;
+  live: Live;
+  greet_hours: [string, string];
+  greet_colour: boolean;
+  greet_gesture: "none" | "bow" | "wave";
 };
 type TryResult = {
   heard: string;
@@ -22,23 +36,65 @@ type TryResult = {
 };
 
 const SWITCHES: { key: keyof Switches; label: string; help: string }[] = [
-  { key: "voice", label: "Voice commands", help: "After the wake word, a visitor names a room and the robot guides them there." },
+  { key: "voice", label: "Voice commands", help: "A visitor asks for a room near the robot - no wake word; it asks back and guides them on yes." },
   { key: "speak", label: "Speak during trips", help: "The robot says the lines below when it sets off, on the way and on arrival." },
-  { key: "greet", label: "Greet faces with a bow", help: "When the robot stands idle and sees a face: bow (preset 3001) and say the greeting." },
+  { key: "greet", label: "Greet faces", help: "Someone close (about 1.8 m) who looks at the robot and stops for 1.5 s is greeted - once per person, at most every 45 s, in greeting hours, never while it guides or talks. Optionally with their clothes' colour and a bow." },
 ];
 
 const REPLIES: { key: keyof Replies; label: string }[] = [
-  { key: "go", label: "Setting off (a room was heard)" },
+  { key: "confirm", label: "Asking back (a room was heard)" },
+  { key: "go", label: "Setting off (the visitor said yes)" },
   { key: "during", label: "On the way" },
   { key: "arrive", label: "Arrived" },
   { key: "unknown", label: "No room heard" },
   { key: "busy", label: "Can't go now (not ready or already guiding)" },
-  { key: "greet", label: "Greeting (with the bow)" },
+  { key: "greet", label: "Greeting" },
+  { key: "greet_colour", label: "Greeting with their clothes' colour ({colour})" },
 ];
+
+function VoiceBadge({ live }: { live: Live }) {
+  const [tone, text]: [Tone, string] =
+    live.state === "listening" ? (live.dialog === "confirming" ? ["primary", `Waiting for yes: ${live.room}`] : ["success", "Listening"])
+    : live.state === "error" ? ["error", "Voice commands: problem"]
+    : live.state === "waiting" ? ["warning", "Waiting for the robot"]
+    : ["light", "Voice commands off"];
+  return <Badge tone={tone} dot>{text}</Badge>;
+}
+
+function VoiceLine({ live }: { live: Live }) {
+  const sk = live.skipped ?? {};
+  const ignored = Object.entries(sk).filter(([, n]) => n > 0).map(([why, n]) => `${n} ${why}`).join(", ");
+  const text =
+    live.state === "listening" && live.walking
+      ? "Guiding a visitor - not listening until the trip ends."
+      : live.state === "listening"
+      ? live.dialog === "confirming"
+        ? `Asked about ${live.room} - waiting for the visitor's answer (${Math.round(live.waiting_s ?? 0)} s left).`
+        : `Listening on the robot's mics${live.heard_at ? ` - last speech ${Math.max(0, Math.round(Date.now() / 1000 - live.heard_at))} s ago` : " - no speech yet"}.`
+      : live.detail || (live.state === "off" ? "Saved off." : "");
+  return (
+    <p className={`ml-14 mt-1 text-theme-xs ${live.state === "error" ? "text-error-600" : "text-gray-600 dark:text-gray-300"}`}>
+      {text}
+      {live.state !== "off" && ignored && <span className="text-gray-400"> Not transcribed or ignored so far: {ignored}.</span>}
+    </p>
+  );
+}
+
+function GreetLine({ live }: { live: Live }) {
+  const g = live.greet;
+  if (!g) return null;
+  const near = g.nearest ? ` · nearest ${g.nearest.distance_m.toFixed(1)} m, ${Math.abs(g.nearest.yaw) <= 0.25 ? "looking at the robot" : "looking away"}` : "";
+  const text =
+    g.state === "watching"
+      ? `Watching the head camera · ${g.people} ${g.people === 1 ? "person" : "people"} in view${near} · ${g.reason} · greeted ${g.greeted_hour} in the last hour.${
+          g.last_line ? ` Last: "${g.last_line}".` : ""}${g.gesture_note ? ` Gesture: ${g.gesture_note}.` : ""}`
+      : g.detail || (g.state === "off" ? "Saved off." : "");
+  return <p className={`ml-14 mt-1 text-theme-xs ${g.state === "error" ? "text-error-600" : "text-gray-600 dark:text-gray-300"}`}>{text}</p>;
+}
 
 const split = (s: string) =>
   s
-    .split(/[,\n]/)
+    .split(/[,\n/]/)
     .map((p) => p.trim())
     .filter(Boolean);
 
@@ -49,6 +105,7 @@ export function Assistant() {
   const [busy, setBusy] = useState(false);
   const [text, setText] = useState("พาไปห้อง Neptune หน่อย");
   const [result, setResult] = useState<TryResult | null>(null);
+  const [live, setLive] = useState<Live | null>(null);
 
   const load = () =>
     getJSON<AssistantData>("/api/assistant")
@@ -61,6 +118,16 @@ export function Assistant() {
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  useEffect(() => {
+    let gone = false;
+    const poll = () => getJSON<Live>("/api/assistant/live").then((l) => !gone && setLive(l)).catch(() => {});
+    poll();
+    const id = setInterval(poll, 2000);
+    return () => {
+      gone = true;
+      clearInterval(id);
+    };
+  }, []);
 
   if (!data) return <PageHeader title="Assistant" />;
 
@@ -70,6 +137,9 @@ export function Assistant() {
       const r = await send("POST", "/api/assistant", {
         ...data.switches,
         replies: data.replies,
+        greet_hours: data.greet_hours,
+        greet_colour: data.greet_colour,
+        greet_gesture: data.greet_gesture,
         phrases: Object.fromEntries(data.rooms.map((room) => [room.name, split(phrases[room.name] ?? "")])),
       });
       notify("success", { title: r.message, reason: "Saved on this PC." });
@@ -93,24 +163,66 @@ export function Assistant() {
     <>
       <PageHeader title="Assistant" />
       <div className="grid grid-cols-12 gap-4 md:gap-6">
+        <div className="col-span-12">
+          <VoiceTest replies={data.replies} rooms={data.rooms.map((r) => r.name)} />
+        </div>
+        <div className="col-span-12">
+          <GreetCameras />
+        </div>
         <div className="col-span-12 space-y-4 md:space-y-6 xl:col-span-5">
           <Card className="p-5 sm:p-6">
             <CardHeader
               title="Switches"
               subtitle="Turned on in the operation room; each makes the robot act on its own"
-              right={<Badge tone={data.robot_link ? "success" : "warning"} dot>{data.robot_link ? "Robot linked" : "Robot speech not linked yet"}</Badge>}
+              right={<VoiceBadge live={live ?? data.live} />}
             />
-            {!data.robot_link && (
-              <Alert variant="info" title="Hearing, speaking and the bow are not connected to the robot yet" className="mb-4">
-                They go through the robot's own bridge (ROS 2). Until that link is in place, the switches are saved but do nothing; the phrase list and
-                "Try a sentence" already work.
-              </Alert>
-            )}
+            <Alert variant="info" title="How voice commands work" className="mb-4">
+              No wake word for reception: a visitor near the robot says "พาไปห้อง …", "ห้อง … อยู่ไหน" or "take me to …". The robot asks
+              "{(data.replies.confirm || "").replace("{room}", "…")}" and then listens only for yes (ใช่, ถูกต้อง, โอเค, yes …) or no (ไม่, ยกเลิก,
+              no …) for 20 s. On yes it says "{data.replies.go}" and walks (the same checks as the Go button), and doesn't listen while it
+              walks. "lingxi lingxi" stays with the robot's own assistant (AgiBot): while someone talks with it, reception keeps out of it.
+              Switches act once saved.
+            </Alert>
             <div className="space-y-4">
               {SWITCHES.map((sw) => (
                 <div key={sw.key}>
                   <Toggle on={data.switches[sw.key]} onChange={(v) => setData({ ...data, switches: { ...data.switches, [sw.key]: v } })} label={sw.label} />
-                  <p className="ml-14 mt-1 text-theme-xs text-gray-500 dark:text-gray-400">{sw.help}</p>
+                  <p className="ml-14 mt-1 text-theme-xs text-gray-500 dark:text-gray-400">
+                    {sw.help}
+                    {!data.links[sw.key] && " Not built yet."}
+                  </p>
+                  {sw.key === "voice" && data.switches.voice && <VoiceLine live={live ?? data.live} />}
+                  {sw.key === "greet" && (
+                    <div className="ml-14 mt-2 flex flex-wrap items-center gap-2 text-theme-xs text-gray-600 dark:text-gray-300">
+                      Greeting hours
+                      <input type="time" value={data.greet_hours[0]} onChange={(e) => setData({ ...data, greet_hours: [e.target.value, data.greet_hours[1]] })}
+                        className="rounded-md border border-gray-300 bg-transparent px-2 py-1 dark:border-gray-700" />
+                      to
+                      <input type="time" value={data.greet_hours[1]} onChange={(e) => setData({ ...data, greet_hours: [data.greet_hours[0], e.target.value] })}
+                        className="rounded-md border border-gray-300 bg-transparent px-2 py-1 dark:border-gray-700" />
+                    </div>
+                  )}
+                  {sw.key === "greet" && (
+                    <div className="ml-14 mt-2 flex flex-wrap items-center gap-x-5 gap-y-2 text-theme-xs text-gray-600 dark:text-gray-300">
+                      <label className="flex items-center gap-2">
+                        <input type="checkbox" checked={data.greet_colour} onChange={(e) => setData({ ...data, greet_colour: e.target.checked })} />
+                        Mention their clothes' colour
+                      </label>
+                      <label className="flex items-center gap-2">
+                        Gesture
+                        <select value={data.greet_gesture} onChange={(e) => setData({ ...data, greet_gesture: e.target.value as AssistantData["greet_gesture"] })}
+                          className="rounded-md border border-gray-300 bg-transparent px-2 py-1 dark:border-gray-700">
+                          <option value="none">None (speech only)</option>
+                          <option value="bow">Bow (at most every 10 min)</option>
+                          <option value="wave">Gentle wave (at most every 10 min)</option>
+                        </select>
+                      </label>
+                      {data.greet_gesture !== "none" && (
+                        <span className="text-warning-600">The robot moves: only in Stable Stand, never while walking.</span>
+                      )}
+                    </div>
+                  )}
+                  {sw.key === "greet" && data.switches.greet && <GreetLine live={live ?? data.live} />}
                 </div>
               ))}
             </div>
@@ -153,7 +265,7 @@ export function Assistant() {
           <Card className="p-5 sm:p-6">
             <CardHeader
               title="Rooms visitors can ask for"
-              subtitle={data.map_id ? `Waypoints of ${data.map_name} · the room name always counts (a one-letter name as "ห้อง A" / "room A"); add what people say, separated by commas` : "No working map"}
+              subtitle={data.map_id ? `Waypoints of ${data.map_name} · the room name always counts (a one-letter name as "ห้อง A" / "room A"); add what people say, separated by commas or /` : "No working map"}
               right={
                 <Button size="sm" onClick={save} disabled={busy}>
                   <Save className="h-4 w-4" /> Save

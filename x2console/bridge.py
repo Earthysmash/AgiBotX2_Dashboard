@@ -49,6 +49,13 @@ PATH_TOPICS = ("/path", "/path_local", "/hybrid_astar_path",
                "/root/ros2_bridge_node/planner_server_ros_node/GridBasedAstar/path",
                "/root/ros2_bridge_node/planner_server_ros_node/GridBased/path")
 PATH_PERIOD = 0.5
+# Voice test (Assistant page): what the robot is saying, and its raw microphones while a listening test records.
+TTS_STATUS = "/interaction/tts_status"   # aimdk_msgs/TtsStatus: text, trace_id, status (1 begin, 2 playing, 3 end, 4 stop, 5 error)
+MIC_TOPIC = "/aima/hal/audio/capture"    # aimdk_msgs/AudioCapture: 16 kHz S16LE, 4 mics + 2 speaker refs, 30 ms chunks (12-14)
+MIC_MAX_S = 20.0
+# AgiBot's own cleaned sound for its speech recognition (aimdk_msgs/ProcessedAudioOutput: header.sequence, stream_id,
+# audio_vad_state 1 begin / 2 processing / 3 end, audio_data). It only flows while the robot's own assistant listens.
+ROBOT_AUDIO = "/agent/process_audio_output"
 
 
 class BridgeState:
@@ -69,6 +76,12 @@ class BridgeState:
         self.volume = None        # {"value": 0..100, "at"} of the built-in speaker
         self.paths = {}           # route topic -> {"frame", "pts": [(x, y)], "at"}: the robot's own planned routes
         self.paths_wanted_until = 0.0
+        self.tts_status = []      # [{"text", "trace_id", "status", "error", "at"}] what the robot said, newest last
+        self.tts_wanted_until = 0.0
+        self.mic_chunks = []      # [(time, robot stamp s or None, raw S16LE interleaved bytes)] while a listening test records
+        self.mic_info = None      # {"channels", "mics", "rate", "format"} of the last chunk
+        self.mic_wanted_until = 0.0
+        self.robot_audio = []     # [(time, sequence, vad state, stream id, bytes)] of ROBOT_AUDIO in the same window
         self.services = {}        # service name -> what the bridge advertised (id, type, request/response schema)
         self.ws, self.send_lock, self.pending, self.next_call, self.codecs = None, None, {}, 1, {}
 
@@ -112,6 +125,135 @@ def level_scan(points, slam_q=None):
                 seen.add(key)
                 out.append((round(x, 3), round(y, 3)))
     return out
+
+
+def mic_audio(chunks, info):
+    """Raw robot mic chunks [(receive time, robot stamp or None, S16LE bytes)], channels interleaved (mics first,
+    then the speaker references) -> dict. Needs numpy (installed with faster-whisper).
+      raw    mono float32 from the loudest mic, chunks joined as they came (how the test sounded before 12-14)
+      mics   float32 (samples, mics): every chunk at its robot stamp, the missing ones patched (voicefx.join_chunks)
+      refs   float32 (samples, 2): the speaker reference channels, same timeline (what the robot itself plays)
+      mic    index of the loudest mic; level its dBFS; received / lost chunks; rate"""
+    import numpy as np
+
+    from . import voicefx
+    ch, mics = max(1, int(info.get("channels") or 6)), max(1, int(info.get("mics") or 4))
+    m, rate = min(mics, ch), int(info.get("rate") or 16000)
+    data = [(c[1] if len(c) > 2 else None, c[-1]) for c in chunks]
+    raw = b"".join(r for _, r in data)
+    n = len(raw) // (2 * ch)
+    if n == 0:
+        return {"raw": np.zeros(0, np.float32), "mics": np.zeros((0, m), np.float32), "refs": np.zeros((0, ch - m), np.float32),
+                "mic": 0, "level": -120.0, "received": 0, "lost": 0, "rate": rate}
+    a = np.frombuffer(raw[: n * 2 * ch], dtype="<i2").reshape(n, ch)[:, :m].astype(np.float32) / 32768.0
+    rms = np.sqrt((a * a).mean(axis=0))
+    k = int(rms.argmax())
+    joined, received, lost = voicefx.join_chunks(data, ch, rate, mics=m)
+    return {"raw": np.ascontiguousarray(a[:, k]), "mics": np.ascontiguousarray(joined[:, :m]),
+            "refs": np.ascontiguousarray(joined[:, m:]), "mic": k,
+            "level": round(20 * math.log10(max(float(rms[k]), 1e-6)), 1), "received": received, "lost": lost, "rate": rate}
+
+
+def mic_piece(msg, now):
+    """One AudioCapture message -> ((time, robot stamp or None, bytes), format info)."""
+    info = msg.get("info") or {}
+    st = msg.get("stamps") or {}
+    stamp = st.get("sec", 0) + st.get("nanosec", 0) / 1e9 if st.get("sec") else None
+    return ((now, stamp, bytes((msg.get("data") or {}).get("data", b""))),
+            {"channels": int(info.get("channels") or 6), "mics": int(msg.get("mic_channels") or 4),
+             "rate": int(info.get("sample_rate") or 16000), "format": str(info.get("sample_format") or "S16LE")})
+
+
+def robot_audio_piece(msg, now):
+    """One ProcessedAudioOutput message -> (time, sequence, vad state, stream id, bytes)."""
+    return (now, (msg.get("header") or {}).get("sequence"), int((msg.get("audio_vad_state") or {}).get("value", 0)),
+            msg.get("stream_id"), bytes(msg.get("audio_data") or b""))
+
+
+async def _subscribe(ws, topics, required):
+    """Wait (up to 3 s) for the bridge to list `topics`, subscribe to those it has -> ({id: channel}, {id: decoder})."""
+    chans, end = {}, time.time() + 3.0
+    while time.time() < end and not all(t in chans for t in topics):
+        try:
+            m = await asyncio.wait_for(ws.recv(), timeout=max(0.05, end - time.time()))
+        except asyncio.TimeoutError:
+            break
+        if isinstance(m, str):
+            d = json.loads(m)
+            if d.get("op") == "advertise":
+                chans.update({c["topic"]: c for c in d["channels"] if c["topic"] in topics})
+                if required in chans:           # the bridge lists what it has at once; don't wait the 3 s for the rest
+                    end = min(end, time.time() + 0.3)
+    if required not in chans:
+        raise RuntimeError(f"the bridge doesn't offer {required}"
+                           + (" (start it with the robot's message types)" if required == MIC_TOPIC else ""))
+    subs = {i + 1: c for i, c in enumerate(chans.values())}
+    dec = {sid: cdr.compile(c["schemaName"], c.get("schema", ""), c.get("schemaEncoding", "ros2msg")) for sid, c in subs.items()}
+    await ws.send(json.dumps({"op": "subscribe", "subscriptions": [{"id": sid, "channelId": c["id"]} for sid, c in subs.items()]}))
+    return subs, dec
+
+
+async def stream_topics(url, topics, on_message, keep_running, on_idle=None, required=None):
+    """`topics` over a websocket of its own: on_message(topic, message, time) for each message while keep_running()
+    (checked right after subscribing, then at least every 0.2 s); on_idle(time) about every 0.2 s. The main connection
+    also decodes the LiDAR and the joints and fell behind: 8-9 % of the microphone pieces seemed lost on it - though
+    most of that was voicefx miscounting them (2026-12-16). Raises when the bridge doesn't offer `required`."""
+    import websockets
+    async with websockets.connect(url, subprotocols=["foxglove.websocket.v1"], max_size=None, open_timeout=5,
+                                  ping_interval=10, ping_timeout=10) as ws:
+        subs, dec = await _subscribe(ws, topics, required or topics[0])
+        idle_at = time.time()
+        try:
+            while keep_running():
+                try:
+                    m = await asyncio.wait_for(ws.recv(), timeout=0.2)
+                except asyncio.TimeoutError:
+                    m = None
+                now = time.time()
+                if isinstance(m, bytes) and len(m) >= 13 and m[0] == 1:
+                    sid = struct.unpack_from("<I", m, 1)[0]
+                    if sid in subs:
+                        on_message(subs[sid]["topic"], dec[sid](m, 13), now)
+                if on_idle and now - idle_at >= 0.2:
+                    idle_at = now
+                    on_idle(now)
+        finally:
+            try:
+                await ws.send(json.dumps({"op": "unsubscribe", "subscriptionIds": list(subs)}))
+            except Exception:  # noqa: BLE001 - closing anyway
+                pass
+
+
+async def record_audio(url, seconds, topics=(MIC_TOPIC, ROBOT_AUDIO)):
+    """The robot's sound over a connection of its own, for `seconds`: microphone pieces [(time, stamp, bytes)], their
+    format, and AgiBot's own cleaned sound [(time, sequence, vad, stream, bytes)] when its assistant listens."""
+    mic, robot, info, end = [], [], {}, []
+
+    def on_message(topic, msg, now):
+        if topic == MIC_TOPIC:
+            piece, fmt = mic_piece(msg, now)
+            mic.append(piece)
+            info.update(fmt)
+        else:
+            robot.append(robot_audio_piece(msg, now))
+
+    def keep():
+        if not end:                                     # the first check comes right after subscribing
+            end.append(time.time() + seconds)
+        return time.time() < end[0]
+
+    await stream_topics(url, topics, on_message, keep, required=MIC_TOPIC)
+    return mic, info, robot
+
+
+def robot_sound(msgs):
+    """ROBOT_AUDIO messages [(time, sequence, vad state, stream id, bytes)] -> (mono float32, messages missing by
+    their sequence numbers). The message doesn't say its format: taken as 16 kHz mono S16LE, like the mics."""
+    import numpy as np
+    raw = b"".join(m[-1] for m in msgs)
+    x = np.frombuffer(raw[: len(raw) // 2 * 2], dtype="<i2").astype(np.float32) / 32768.0
+    seqs = [m[1] for m in msgs if m[1] is not None]
+    return x, sum(b - a - 1 for a, b in zip(seqs, seqs[1:]) if 1 < b - a < 1000)
 
 
 def path_points(msg, now, max_points=400):
@@ -175,8 +317,8 @@ async def _session(ws, state: BridgeState, still_current=lambda: True):
     by_sid = {}              # subscription id -> channel
     last = {}                # topic -> when the last kept message arrived
     decoders, next_id = {}, 1
-    wanted = (set(CAMERAS.values()) | {LIDAR, SLAM_POSE, PNC_REPLY, VOLUME_TOPIC} | set(JOINT_TOPICS.values())
-              | set(MOTOR_TOPICS) | set(PATH_TOPICS))
+    wanted = (set(CAMERAS.values()) | {LIDAR, SLAM_POSE, PNC_REPLY, VOLUME_TOPIC, TTS_STATUS, MIC_TOPIC, ROBOT_AUDIO}
+              | set(JOINT_TOPICS.values()) | set(MOTOR_TOPICS) | set(PATH_TOPICS))
     group_of = {v: k for k, v in JOINT_TOPICS.items()}
     by_topic = {v: k for k, v in CAMERAS.items()}
     connected_at = time.time()
@@ -198,7 +340,9 @@ async def _session(ws, state: BridgeState, still_current=lambda: True):
             want = ({LIDAR, SLAM_POSE, PNC_REPLY, VOLUME_TOPIC}
                     | (set(CAMERAS.values()) if time.time() < state.camera_wanted_until else set())
                     | (set(JOINT_TOPICS.values()) | set(MOTOR_TOPICS) if time.time() < state.joints_wanted_until else set())
-                    | (set(PATH_TOPICS) if time.time() < state.paths_wanted_until else set()))
+                    | (set(PATH_TOPICS) if time.time() < state.paths_wanted_until else set())
+                    | ({TTS_STATUS} if time.time() < state.tts_wanted_until else set())
+                    | ({MIC_TOPIC, ROBOT_AUDIO} if time.time() < state.mic_wanted_until else set()))
             new, gone = [], []
             for topic, c in list(wanted_ch.items()):
                 if topic in want and topic not in active:
@@ -268,7 +412,7 @@ async def _session(ws, state: BridgeState, still_current=lambda: True):
             if not c:                                           # a message still in flight after we unsubscribed
                 continue
             topic, now = c["topic"], time.time()
-            period = (0.0 if topic in (PNC_REPLY, VOLUME_TOPIC) else SLAM_PERIOD if topic == SLAM_POSE
+            period = (0.0 if topic in (PNC_REPLY, VOLUME_TOPIC, TTS_STATUS, MIC_TOPIC, ROBOT_AUDIO) else SLAM_PERIOD if topic == SLAM_POSE
                       else JOINT_PERIOD if topic in group_of else MOTOR_PERIOD if topic in MOTOR_TOPICS
                       else PATH_PERIOD if topic in PATH_TOPICS else FRAME_PERIOD)
             if now - last.get(topic, 0.0) < period:
@@ -304,6 +448,18 @@ async def _session(ws, state: BridgeState, still_current=lambda: True):
                     state.volume = {"value": int(msg.get("audio_volume", 0)), "at": now}
             elif topic in PATH_TOPICS:
                 state.paths[topic] = path_points(msg, now)
+            elif topic == TTS_STATUS:
+                state.tts_status = (state.tts_status + [{
+                    "text": str(msg.get("text", ""))[:300], "trace_id": str(msg.get("trace_id", "")),
+                    "status": int((msg.get("tts_status") or {}).get("value", 0)), "error": str(msg.get("error_message", "")),
+                    "at": now}])[-50:]
+            elif topic == MIC_TOPIC:
+                if now < state.mic_wanted_until and len(state.mic_chunks) < int(MIC_MAX_S / 0.03):
+                    piece, state.mic_info = mic_piece(msg, now)
+                    state.mic_chunks.append(piece)
+            elif topic == ROBOT_AUDIO:
+                if now < state.mic_wanted_until and len(state.robot_audio) < 5000:
+                    state.robot_audio.append(robot_audio_piece(msg, now))
             elif topic == SLAM_POSE:
                 pp, o = msg["pose"]["pose"]["position"], msg["pose"]["pose"]["orientation"]
                 q = (o["x"], o["y"], o["z"], o["w"])

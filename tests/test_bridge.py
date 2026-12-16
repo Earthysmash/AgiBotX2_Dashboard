@@ -272,5 +272,136 @@ check("robot route (nav_msgs/Path): thinned to about 400 points, the end kept, f
       len(_pp["pts"]) <= 402 and _pp["pts"][0] == (0.0, 0.0) and _pp["pts"][-1] == (1000.0, 500.0)
       and _pp["frame"] == "map" and _pp["at"] == 12.0, f"{len(_pp['pts'])} {_pp['pts'][-1]}")
 check("an empty route has no points", path_points({"header": {}, "poses": []}, 1.0)["pts"] == [])
+import math as _m  # noqa: E402
+import struct as _st  # noqa: E402
+from x2console.bridge import mic_audio, robot_sound  # noqa: E402
+_frames = []
+for _i in range(1600):                                   # 0.1 s at 16 kHz: mic 1 loud, mic 0 quiet, speaker refs louder still
+    _v = int(16384 * _m.sin(2 * _m.pi * 440 * _i / 16000))
+    _frames.append(_st.pack("<6h", _v // 64, _v, 0, 0, 32000, 32000))
+_raw = b"".join(_frames)
+_s = mic_audio([(0.0, None, _raw[:5760]), (0.03, None, _raw[5760:])], {"channels": 6, "mics": 4})
+check("robot mics: the loudest microphone is used, the speaker references are ignored",
+      _s["mic"] == 1 and len(_s["raw"]) == 1600 and abs(float(abs(_s["raw"]).max()) - 0.5) < 0.01
+      and _s["mics"].shape == (1600, 4), f"mic {_s['mic']}, {len(_s['raw'])} samples, {_s['mics'].shape}")
+check("robot mics: level in dBFS (a 0.5 sine is about -9 dB)", -10.0 < _s["level"] < -8.0, str(_s["level"]))
+_e = mic_audio([], {"channels": 6})
+check("robot mics: no audio gives silence", _e["level"] == -120.0 and len(_e["raw"]) == 0 and _e["lost"] == 0)
+_s = mic_audio([(1.0, 10.0, _raw[:5760]), (1.0, 10.03, _raw[5760:11520]), (1.1, 10.09, _raw[11520:17280])],
+               {"channels": 6, "mics": 4, "rate": 16000})
+check("robot mics: a piece missing by the robot's stamps is patched in, not spliced out (the raw one is as it came)",
+      _s["lost"] == 1 and _s["received"] == 3 and _s["mics"].shape == (1920, 4) and len(_s["raw"]) == 1440
+      and float(abs(_s["mics"][960:1440, 1]).max()) > 0.2, f"lost {_s['lost']}, {_s['mics'].shape}")
+check("robot mics: the speaker reference channels come back too, on the same timeline",
+      _s["refs"].shape == (1920, 2) and float(abs(_s["refs"][:480]).max()) > 0.9, str(_s["refs"].shape))
+check("robot mics: the old (time, bytes) pairs still work", len(mic_audio([(0.0, _raw[:5760])], {"channels": 6})["raw"]) == 480)
+_x, _miss = robot_sound([(0.0, 1, 1, 7, b"\x00\x10" * 320), (0.1, 2, 2, 7, b"\x00\x10" * 320), (0.2, 4, 3, 7, b"\x00\x10" * 320)])
+check("the robot's own cleaned sound: joined as 16 kHz mono, a gap in its sequence numbers counted",
+      len(_x) == 960 and _miss == 1 and abs(float(_x[0]) - 0.125) < 1e-6, f"{len(_x)} samples, {_miss} missing")
+# ---- recording the robot's sound over a connection of its own
+from x2console.bridge import MIC_TOPIC, ROBOT_AUDIO, record_audio  # noqa: E402
+
+CAPTURE = """builtin_interfaces/Time stamps
+uint8 mic_channels
+uint8 ref_channels
+AudioInfo info
+AudioData data
+string pkg_name
+================================================================================
+MSG: aimdk_msgs/AudioData
+uint8[] data
+================================================================================
+MSG: aimdk_msgs/AudioInfo
+uint8 channels
+uint32 sample_rate
+uint32 size
+string sample_format
+string coding_format
+================================================================================
+MSG: builtin_interfaces/Time
+int32 sec
+uint32 nanosec"""
+PROCESSED = """MessageHeader header
+uint32 stream_id
+AudioVadStateType audio_vad_state
+uint8[] audio_data
+================================================================================
+MSG: aimdk_msgs/AudioVadStateType
+uint8 value
+================================================================================
+MSG: aimdk_msgs/MessageHeader
+builtin_interfaces/Time stamp
+string frame_id
+uint32 sequence
+builtin_interfaces/Time meas_stamp
+================================================================================
+MSG: builtin_interfaces/Time
+int32 sec
+uint32 nanosec"""
+enc_cap = cdr.compile_encoder("aimdk_msgs/msg/AudioCapture", CAPTURE)
+enc_pro = cdr.compile_encoder("aimdk_msgs/msg/ProcessedAudioOutput", PROCESSED)
+audio_seen = {"unsubscribe": 0}
+
+
+async def fake_audio_bridge(ws):
+    await ws.send(json.dumps({"op": "advertise", "channels": [
+        {"id": 5, "topic": MIC_TOPIC, "encoding": "cdr", "schemaName": "aimdk_msgs/msg/AudioCapture", "schema": CAPTURE, "schemaEncoding": "ros2msg"},
+        {"id": 6, "topic": ROBOT_AUDIO, "encoding": "cdr", "schemaName": "aimdk_msgs/msg/ProcessedAudioOutput", "schema": PROCESSED, "schemaEncoding": "ros2msg"},
+        {"id": 7, "topic": "/aima/hal/sensor/lidar_chest_front/lidar_pointcloud_down_sampling", "encoding": "cdr", "schemaName": "x", "schema": ""}]}))
+    async for m in ws:
+        d = json.loads(m)
+        if d["op"] == "subscribe":
+            by = {s["channelId"]: s["id"] for s in d["subscriptions"]}
+            for k in range(10 if 5 in by else 0):
+                body = enc_cap({"stamps": {"sec": 100, "nanosec": k * 30_000_000}, "mic_channels": 4, "ref_channels": 2,
+                                "info": {"channels": 6, "sample_rate": 16000, "size": 5760, "sample_format": "S16LE", "coding_format": "pcm"},
+                                "data": {"data": bytes(5760)}, "pkg_name": ""})
+                await ws.send(bytes([1]) + struct.pack("<IQ", by[5], time.time_ns()) + body)
+            for k in (1, 2, 4) if 6 in by else ():
+                body = enc_pro({"header": {"stamp": {"sec": 1, "nanosec": 0}, "frame_id": "", "sequence": k, "meas_stamp": {"sec": 1, "nanosec": 0}},
+                                "stream_id": 1, "audio_vad_state": {"value": 2}, "audio_data": bytes(3200)})
+                await ws.send(bytes([1]) + struct.pack("<IQ", by[6], time.time_ns()) + body)
+        elif d["op"] == "unsubscribe":
+            audio_seen["unsubscribe"] += len(d["subscriptionIds"])
+
+
+async def audio_main():
+    with socket.socket() as sk:
+        sk.bind(("127.0.0.1", 0))
+        port = sk.getsockname()[1]
+    async with websockets.serve(fake_audio_bridge, "127.0.0.1", port, subprotocols=["foxglove.websocket.v1"]):
+        return await record_audio(f"ws://127.0.0.1:{port}", 1.0)
+
+
+mic, info, robot = asyncio.run(audio_main())
+check("own connection for sound: the microphone pieces with their robot stamps and format, nothing else subscribed",
+      len(mic) == 10 and abs(mic[3][1] - 100.09) < 1e-6 and len(mic[0][2]) == 5760 and info == {"channels": 6, "mics": 4, "rate": 16000, "format": "S16LE"},
+      f"{len(mic)} pieces, {info}")
+check("...and AgiBot's own cleaned sound with its sequence numbers; unsubscribed at the end",
+      [r[1] for r in robot] == [1, 2, 4] and len(robot[0][4]) == 3200 and audio_seen["unsubscribe"] == 2, str([r[1] for r in robot]))
+from x2console.bridge import stream_topics  # noqa: E402
+
+
+async def stream_main():
+    with socket.socket() as sk:
+        sk.bind(("127.0.0.1", 0))
+        port = sk.getsockname()[1]
+    seen, idle, t_end = [], [], time.time() + 1.0
+    async with websockets.serve(fake_audio_bridge, "127.0.0.1", port, subprotocols=["foxglove.websocket.v1"]):
+        await stream_topics(f"ws://127.0.0.1:{port}", (ROBOT_AUDIO,), lambda tp, m, now: seen.append((tp, m["header"]["sequence"])),
+                            lambda: time.time() < t_end, on_idle=idle.append, required=ROBOT_AUDIO)
+    async with websockets.serve(fake_bridge, "127.0.0.1", port, subprotocols=["foxglove.websocket.v1"]):
+        try:
+            await stream_topics(f"ws://127.0.0.1:{port}", (ROBOT_AUDIO,), lambda *a: None, lambda: True, required=ROBOT_AUDIO)
+            missing = "no error"
+        except RuntimeError as exc:
+            missing = str(exc)
+    return seen, idle, missing
+
+
+seen, idle, missing = asyncio.run(stream_main())
+check("a stream of its own: only the topic asked for, until told to stop; the idle hook keeps ticking",
+      [s[1] for s in seen] == [1, 2, 4] and all(s[0] == ROBOT_AUDIO for s in seen) and len(idle) >= 3, f"{seen} idle {len(idle)}")
+check("...and a bridge without that topic says so", "doesn't offer /agent/process_audio_output" in missing, missing)
 print(f"\n{sum(RESULTS)}/{len(RESULTS)} passed")
 sys.exit(0 if all(RESULTS) else 1)

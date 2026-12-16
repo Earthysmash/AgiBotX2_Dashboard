@@ -67,8 +67,29 @@ api.navigation_action = lambda action, task_id, confirmed=False: actions.append(
 
 port = free_port()
 BASE = f"http://127.0.0.1:{port}"
-server = uvicorn.Server(uvicorn.Config(create_app(cfg, api, robot, log, background=False),
-                                       host="127.0.0.1", port=port, log_level="error"))
+class FakeAsr:                                           # Thai speech-to-text stand-in: no model needed in tests
+    def __init__(self):
+        self.calls, self.script = [], []                 # script: texts to hear next (voice commands)
+
+    def info(self):
+        return {"installed": True, "model": "fake", "downloaded": True, "loaded": True, "state": "ready", "error": "", "device": "CPU"}
+
+    def transcribe(self, audio, prompt="", hints=None):
+        self.calls.append((len(audio), hints["th"] if hints else prompt, hints))
+        self.last_language = "th"
+        return (self.script.pop(0) if self.script else "หลิงชีหลิงชี พาไป Lab หน่อยครับ"), 0.01
+
+    def transcribe_command(self, audio):                 # voice commands: the fast Thai-model pass
+        self.calls.append((len(audio), "command", None))
+        return (self.script.pop(0) if self.script else "หลิงชีหลิงชี พาไป Lab หน่อยครับ"), 0.01, {"logprob": -0.1, "no_speech": 0.01}
+
+    def speech_seconds(self, audio):
+        return 1.0
+
+
+FAKE_ASR = FakeAsr()
+APP = create_app(cfg, api, robot, log, background=False, asr=FAKE_ASR)
+server = uvicorn.Server(uvicorn.Config(APP, host="127.0.0.1", port=port, log_level="error"))
 threading.Thread(target=server.run, daemon=True).start()
 for _ in range(100):
     if server.started:
@@ -434,8 +455,10 @@ check("last working map remembered for when the map service is down", s["last_wo
 make_ready()
 robot.rooms.add("42", "Neptune", 1.0, 2.0, 0.0)
 st, ad = request("GET", "/api/assistant")
-check("assistant lists the working map's rooms, switches off, not linked to the robot yet", st == 200
-      and any(r["name"] == "Neptune" for r in ad["rooms"]) and not any(ad["switches"].values()) and ad["robot_link"] is False, str(ad)[:200])
+check("assistant lists the working map's rooms, switches off; voice commands, trip speech and greeting linked", st == 200
+      and any(r["name"] == "Neptune" for r in ad["rooms"]) and not any(ad["switches"].values())
+      and ad["links"] == {"voice": True, "speak": True, "greet": True} and ad["live"]["dialog"] == "idle"
+      and ad["greet_hours"] == ["07:00", "20:00"], str(ad)[:200])
 st, sv = request("POST", "/api/assistant", {"phrases": {"Neptune": "เนปจูน, ห้องเนปจูน"}, "replies": {"go": "ตามมาเลย {room}"}})
 check("saving needs the console header", st == 403, str(sv)[:120])
 st, sv = request("POST", "/api/assistant", {"phrases": {"Neptune": "เนปจูน, ห้องเนปจูน"}, "replies": {"go": "ตามมาเลย {room}"}}, C)
@@ -444,8 +467,8 @@ check("phrases and replies saved", st == 200 and next(r for r in ad["rooms"] if 
       and ad["replies"]["go"] == "ตามมาเลย {room}", str(ad)[:200])
 n_sent = len(sent)
 st, tr = request("POST", "/api/assistant/try", {"text": "พาไปห้องเนปจูนหน่อย"}, C)
-check("dry run: the room and the reply, nothing sent", st == 200 and tr["match"]["room"] == "Neptune"
-      and tr["reply"] == "ตามมาเลย Neptune" and len(sent) == n_sent, str(tr)[:200])
+check("dry run: the room, and the robot asks to confirm it first; nothing sent", st == 200 and tr["match"]["room"] == "Neptune"
+      and tr["reply"] == "คุณจะไปห้อง Neptune ใช่ไหมครับ" and "confirm" in tr["action"] and len(sent) == n_sent, str(tr)[:200])
 st, tr = request("POST", "/api/assistant/try", {"text": "  "}, C)
 check("dry run needs a sentence", st == 400, str(tr)[:120])
 robot.rooms.remove("42", "Neptune")
@@ -571,6 +594,243 @@ got = request("GET", "/api/settings")[1]
 check("robot Wi-Fi addresses saved and used at once", st == 200 and all(got[k] == v for k, v in WIFI.items())
       and api._target("PncService") == "192.168.88.138:53176" and api._target("MappingService") == "192.168.88.138:50000"
       and api._target("SLAMLocalizationService") == "192.168.88.88:51057", str(s))
+
+# ------------------------------------------------ voice test (Assistant page): speak and listen, no walking
+st, s = request("POST", "/api/voice/say", {"text": "สวัสดีครับ"}, C)
+check("speaking needs the bridge", st == 502, str(s)[:120])
+said = []
+
+
+async def fake_tts(state, name, req, timeout=6.0):
+    said.append((name, req))
+    return {"response": {"header": {"code": 0}}, "raw": b"\x01"}
+srv.call_service = fake_tts
+st, s = request("POST", "/api/voice/say", {"text": "สวัสดีครับ ยินดีต้อนรับครับ"}, C)
+r = said[-1][1]["tts_req"] if said else {}
+check("the robot says the text: PlayTts, interaction priority, named caller, a trace id",
+      st == 200 and said[-1][0] == "/aimdk_5Fmsgs/srv/PlayTts" and r.get("text") == "สวัสดีครับ ยินดีต้อนรับครับ"
+      and r.get("priority_level") == {"value": 6} and r.get("domain") == "x2-console" and s.get("trace_id") == r.get("trace_id")
+      and robot.bridge.tts_wanted_until > time.time(), str(s)[:160])
+st, s = request("POST", "/api/voice/say", {"text": "  "}, C)
+check("nothing to say is refused", st == 400)
+cfg["read_only"] = True
+st, s = request("POST", "/api/voice/say", {"text": "hello"}, C)
+check("read-only mode blocks speaking", st == 403 and len(said) == 1, str(s)[:100])
+cfg["read_only"] = False
+srv.call_service = real_call
+
+robot.rooms.add("42", "Lab", 1.0, 1.0, 0.0)
+sent_before = len(sent)
+st, s = request("POST", "/api/voice/listen", {"seconds": 2}, C)
+check("listening needs the bridge (the microphones come through it)", st == 502, str(s)[:120])
+robot.bridge.ws = object()
+cfg["bridge_url"] = ""                                   # earlier link tests set the robot's address: never reach the robot here
+srv.asr_module.installed = lambda: True
+st, s = request("POST", "/api/voice/listen", {"seconds": 2}, C)
+time.sleep(0.4)
+import math as _m  # noqa: E402
+import struct as _st  # noqa: E402
+_tone = b"".join(_st.pack("<6h", 0, int(12000 * _m.sin(2 * _m.pi * 300 * i / 16000)), 0, 0, 0, 0) for i in range(16000 * 2))
+robot.bridge.mic_info = {"channels": 6, "mics": 4, "rate": 16000, "format": "S16LE"}
+_calls_before = len(FAKE_ASR.calls)
+for _i, k in enumerate(range(0, len(_tone), 5760)):
+    if _i != 10:                                         # one 30 ms piece never arrives (the bridge's 1-deep queue)
+        robot.bridge.mic_chunks.append((time.time(), 50.0 + _i * 0.03, _tone[k:k + 5760]))
+_rtone = b"".join(_st.pack("<h", int(8000 * _m.sin(2 * _m.pi * 400 * i / 16000))) for i in range(16000))
+for _i in range(10):                                     # AgiBot's own cleaned sound, its sequence 1..11 without 5
+    robot.bridge.robot_audio.append((time.time(), _i + 1 + (_i >= 4), 2, 7, _rtone[_i * 3200:(_i + 1) * 3200]))
+v = {}
+for _ in range(80):
+    v = request("GET", "/api/voice")[1]
+    if v["listen"].get("state") == "error" or (v["listen"].get("state") == "done" and not v["listen"].get("comparing")):
+        break
+    time.sleep(0.1)
+L = v.get("listen", {})
+check("listening test: robot mic -> Thai text -> the room it would lead to (nothing sent)",
+      st == 200 and L.get("state") == "done" and L.get("heard", "").startswith("หลิงชี") and L.get("wake") is True
+      and (L.get("answer") or {}).get("match", {}).get("room") == "Lab" and L.get("mic") == 1 and len(sent) == sent_before
+      and abs(L.get("recorded", 0) - 2.0) < 0.05, str(L)[:220])
+check("the speech-to-text was told the wake word and the room names", FAKE_ASR.calls and "Lab" in FAKE_ASR.calls[-1][1]
+      and "หลิงชี" in FAKE_ASR.calls[-1][1], str(FAKE_ASR.calls[-1:]))
+_vers = L.get("versions") or []
+check("AgiBot's own cleaned sound first (the clearest), then ours and the sound as it arrived, to compare",
+      [x.get("key") for x in _vers] == ["robot", "clean", "raw"] and all(not x.get("pending") and x.get("heard") for x in _vers)
+      and len(FAKE_ASR.calls) - _calls_before == 3 and L.get("comparing") is False and L.get("robot_msgs") == 10
+      and "1 pieces missing" in _vers[0].get("label", "") and all(x.get("language") == "th" for x in _vers), str(_vers)[:300])
+check("speech-to-text gets a Thai and an English hint and picks the language itself",
+      set(FAKE_ASR.calls[-1][2]) == {"th", "en"} and "Lab" in FAKE_ASR.calls[-1][2]["en"], str(FAKE_ASR.calls[-1][2]))
+check("sound lost on the way is counted (one piece of 67) and patched: the cleaned one keeps the full 2 s",
+      (L.get("lost") or {}).get("chunks") == 1 and (L.get("lost") or {}).get("of") == 67 and _vers[1].get("secs") == 2.0,
+      str(L.get("lost")) + " " + str([x.get("secs") for x in _vers]))
+check("how muffled each version is (share of 1-4 kHz) is shown", all("highs" in x for x in _vers), str([x.get("highs") for x in _vers]))
+
+
+def _wav(name):
+    try:
+        with NO_PROXY.open(urllib.request.Request(BASE + f"/api/voice/{name}.wav"), timeout=5) as _r:
+            return _r.status, _r.read()
+    except urllib.error.HTTPError as _e:
+        return _e.code, b""
+
+
+_ok = {n: _wav(n) for n in ("clean", "raw", "robot", "last")}
+check("every version can be played back (last = the cleaned one; the raw one is short of the lost piece)", all(c == 200 and w[:4] == b"RIFF" for c, w in _ok.values())
+      and len(_ok["clean"][1]) == 44 + 32000 * 2 and len(_ok["raw"][1]) == 44 + 31520 * 2 and _ok["last"][1] == _ok["clean"][1],
+      str({n: (c, len(w)) for n, (c, w) in _ok.items()}))
+check("no other files are served from there", _wav("..%2Fconfig")[0] == 404 and _wav("secret")[0] == 404)
+st, s = request("POST", "/api/voice/listen", {"seconds": 2}, C)
+time.sleep(0.2)
+st2, s2 = request("POST", "/api/voice/listen", {"seconds": 2}, C)
+check("one listening test at a time", st == 200 and st2 == 409, f"{st} {st2}")
+for _ in range(60):
+    if request("GET", "/api/voice")[1]["listen"].get("state") in ("done", "error"):
+        break
+    time.sleep(0.1)
+# ---- this PC's microphone (recorded by the browser): transcribed like the robot's, into the transcript
+import io as _io  # noqa: E402
+import wave as _wave  # noqa: E402
+_buf = _io.BytesIO()
+with _wave.open(_buf, "wb") as _w:
+    _w.setnchannels(1)
+    _w.setsampwidth(2)
+    _w.setframerate(16000)
+    _w.writeframes(b"".join(_st.pack("<h", int(16384 * _m.sin(2 * _m.pi * 440 * i / 16000))) for i in range(16000)))
+
+
+def _post_audio(data, headers):
+    try:
+        with NO_PROXY.open(urllib.request.Request(BASE + "/api/voice/transcribe", data=data, headers=headers, method="POST"), timeout=20) as _r:
+            return _r.status, json.loads(_r.read())
+    except urllib.error.HTTPError as _e:
+        return _e.code, json.loads(_e.read() or b"{}")
+
+
+_calls_before = len(FAKE_ASR.calls)
+st, s = _post_audio(_buf.getvalue(), {"Content-Type": "audio/wav", "X-X2-Console": "1"})
+check("this PC's microphone: the recording is turned into text, the wake word and the room it would lead to",
+      st == 200 and s.get("source") == "pc" and s.get("wake") is True and s.get("room") == "Lab" and abs(s.get("secs", 0) - 1.0) < 0.05
+      and -10.0 < (s.get("level") or 0) < -8.0 and len(FAKE_ASR.calls) == _calls_before + 1
+      and FAKE_ASR.calls[-1][1] == "หลิงชีหลิงชี พาไปห้อง Lab" and len(sent) == sent_before, str(s)[:250])
+_tr = request("GET", "/api/voice")[1].get("transcript", [])
+check("the transcript has what the robot heard and what this PC heard, oldest first",
+      [e.get("source") for e in _tr][-2:] == ["robot", "pc"] and _tr[-1].get("room") == "Lab", str([(e.get("source"), e.get("room")) for e in _tr]))
+check("the PC recording can be played back", _wav("pc")[0] == 200 and _wav("pc")[1][:4] == b"RIFF")
+check("a recording without the console's header is refused", _post_audio(_buf.getvalue(), {"Content-Type": "audio/wav"})[0] == 403)
+check("an empty recording is refused", _post_audio(b"", {"Content-Type": "audio/webm", "X-X2-Console": "1"})[0] == 400)
+check("garbage instead of sound is refused, not crashed on", _post_audio(b"not audio at all" * 10, {"Content-Type": "audio/webm", "X-X2-Console": "1"})[0] == 400)
+st, s = request("DELETE", "/api/voice/transcript", None, C)
+check("the transcript can be cleared", st == 200 and request("GET", "/api/voice")[1].get("transcript") == [], str(s)[:100])
+
+# ---- voice commands, wired: AgiBot's sound -> text -> "คุณจะไปห้อง Lab ใช่ไหมครับ" -> yes -> go line and the trip
+import asyncio  # noqa: E402
+make_ready()
+robot.forget_pose("test")                        # no position: the trip goes straight to the robot's planner
+request("POST", "/api/assistant", {"replies": {"go": "เชิญตามผมมานะครับ"}}, C)   # an earlier test changed it
+said, sent_before = [], len(sent)
+srv.call_service = fake_tts
+agent = APP.state.voice_agent
+run = lambda coro: asyncio.run_coroutine_threadsafe(coro, APP.state.loop).result(15)
+FAKE_ASR.script = ["พาไปห้อง Lab หน่อยครับ", "ใช่ครับ"]      # reception: no wake word ("lingxi lingxi" is AgiBot's)
+run(agent.handle((bytes(32000), time.time() - 1.0, time.time())))
+lines = [r[1]["tts_req"] for r in said]
+check("a room heard in the robot's conversation: it asks back, cutting in on its own assistant",
+      [x["text"] for x in lines] == ["คุณจะไปห้อง Lab ใช่ไหมครับ"] and lines[0]["is_interrupted"] is True and not sent[sent_before:]
+      and request("GET", "/api/assistant/live")[1].get("dialog") == "confirming", str(lines))
+_, live_now = request("GET", "/api/assistant/live")
+run(agent.handle((bytes(32000), time.time(), agent.speaking_until + 1.0)))
+for _ in range(100):
+    if sent[sent_before:]:
+        break
+    time.sleep(0.02)
+st, s = request("GET", "/api/state")
+check("yes: 'เชิญตามผมมานะครับ', then the trip to Lab (as if Go was pressed)", said[-1][1]["tts_req"]["text"] == "เชิญตามผมมานะครับ"
+      and sent[sent_before:] and sent[sent_before][1:3] == (1.0, 1.0) and s.get("job", {}).get("name") == "Lab", f"{[r[1]['tts_req']['text'] for r in said]} {sent[sent_before:]}")
+_tr = request("GET", "/api/voice")[1].get("transcript") or []
+check("both utterances are in the transcript as voice commands", [e.get("source") for e in _tr][-2:] == ["voice", "voice"]
+      and "guiding to Lab" in _tr[-1].get("action", ""), str([(e.get("source"), e.get("action")) for e in _tr]))
+FAKE_ASR.script = ["พาไปห้อง Lab หน่อย"]
+n_said, n_calls = len(said), len(FAKE_ASR.calls)
+run(agent.handle((bytes(32000), time.time(), agent.speaking_until + 2.0)))
+check("while the robot walks that trip it doesn't even transcribe (footsteps), says nothing, starts nothing",
+      len(said) == n_said and len(FAKE_ASR.calls) == n_calls and len(sent[sent_before:]) == 1
+      and request("GET", "/api/assistant/live")[1].get("skipped", {}).get("walking") == 1, str([r[1]["tts_req"]["text"] for r in said]))
+FAKE_ASR.script = []
+request("POST", "/api/cmd/nav-cancel", {}, CC)
+
+# ---- face greeting: close, looking at the robot, stayed -> the greet line once (speech only)
+from x2console.greeter import Face  # noqa: E402
+st, s = request("POST", "/api/assistant", {"greet_hours": ["18:00", "08:00"]}, C)
+check("greeting hours must be two times, the first earlier", st == 400, str(s)[:120])
+request("POST", "/api/assistant", {"greet_hours": ["00:00", "23:59"]}, C)
+agent.speaking_until = 0.0
+said.clear()
+greet_once, t0 = APP.state.greet_once, time.time()
+face = Face((0.4, 0.3, 0.12, 0.18), distance_m=1.2)
+d1 = run(greet_once([face], t0))
+d2 = run(greet_once([face], t0 + 1.5))
+d3 = run(greet_once([face], t0 + 3.0))
+check("a visitor close and looking at the robot for 1.5 s is greeted once: the greet line, and not again",
+      not d1["greet"] and d2["greet"] and not d3["greet"] and [r[1]["tts_req"]["text"] for r in said] == ["สวัสดีครับ ยินดีต้อนรับครับ"],
+      f"{d1['reason']} | {d2['reason']} | {d3['reason']} | {[r[1]['tts_req']['text'] for r in said]}")
+lv = request("GET", "/api/assistant/live")[1].get("greet", {})
+check("the page sees it: one greeting this hour, the nearest face 1.2 m away", lv.get("greeted_hour") == 1
+      and (lv.get("nearest") or {}).get("distance_m") == 1.2, str(lv)[:200])
+# with their clothes' colour, and a bow (Stable Stand only, at most every 10 min)
+request("POST", "/api/assistant", {"greet_gesture": "bow"}, C)
+said.clear()
+other = Face((0.10, 0.30, 0.12, 0.18), distance_m=1.0, colour="น้ำเงิน")
+t1 = t0 + 60
+agent.speaking_until = 0.0                       # simulated time runs ahead of the clock the "still speaking" check reads
+run(greet_once([other], t1))
+d4 = run(greet_once([other], t1 + 1.5))
+names = [r[0] for r in said]
+bow = next((r[1] for r in said if r[0].endswith("SetMcPresetMotion")), None)
+check("a visitor in a blue top: 'วันนี้เสื้อสีน้ำเงินดูดีมากเลยครับ', then the bow (motion 3001, area 11, not interrupting)",
+      d4["greet"] and said and "เสื้อสีน้ำเงิน" in said[0][1]["tts_req"]["text"] and bow and bow["motion"] == {"value": 3001}
+      and bow["area"] == {"value": 11} and bow["interrupt"] is False, f"{names} {said[0][1] if said else ''}")
+said.clear()
+third = Face((0.75, 0.30, 0.12, 0.18), distance_m=1.0)
+agent.speaking_until = 0.0
+run(greet_once([third], t1 + 60))
+d5 = run(greet_once([third], t1 + 61.5))
+check("the next visitor a minute later is greeted, but no second bow within 10 min",
+      d5["greet"] and not any(r[0].endswith("SetMcPresetMotion") for r in said)
+      and "at most every" in request("GET", "/api/assistant/live")[1]["greet"]["gesture_note"], str([r[0] for r in said]))
+with live.lock:
+    live.mode = "LOCOMOTION_DEFAULT"
+said.clear()
+fourth = Face((0.40, 0.70, 0.12, 0.18), distance_m=1.0)
+agent.speaking_until = 0.0
+run(greet_once([fourth], t1 + 800))
+run(greet_once([fourth], t1 + 801.5))
+check("no bow outside Stable Stand (AimDK needs STAND_DEFAULT for preset motions)",
+      not any(r[0].endswith("SetMcPresetMotion") for r in said)
+      and "not Stable Stand" in request("GET", "/api/assistant/live")[1]["greet"]["gesture_note"], str([r[0] for r in said]))
+with live.lock:
+    live.mode = "STAND_DEFAULT"
+request("POST", "/api/assistant", {"greet_gesture": "none"}, C)
+srv.call_service = real_call
+# ---- face greeting structure: which head camera to rely on (from the frames the bridge brings), read-only
+from PIL import Image as _Image  # noqa: E402
+_img = _Image.new("RGB", (640, 480), (120, 110, 100))
+for _i in range(0, 640, 40):
+    _img.paste((30 + _i % 200, 200 - _i % 150, 90), (_i, 100, _i + 20, 380))
+_jb = _io.BytesIO()
+_img.save(_jb, "JPEG")
+_now = time.time()
+for _k in range(4):
+    for _name in srv.CAMERAS:
+        robot.bridge.frames[_name] = (_jb.getvalue(), _now - 3 + _k)
+    request("GET", "/api/greeter")
+robot.bridge.camera_wanted_until = 0.0
+st, s = request("GET", "/api/greeter?watch=1")
+check("face greeting: the 5 head cameras are scored and the eye-height head-centre one is relied on when all send good pictures",
+      st == 200 and len(s.get("cameras", [])) == 5 and s.get("chosen") == "Head centre"
+      and s["cameras"][-1]["camera"] == "Head rear" and s.get("detector") == "none", str(s)[:200])   # loads once greeting is on
+check("checking the cameras keeps them subscribed, like the Sensors page", robot.bridge.camera_wanted_until > time.time())
+robot.bridge.frames.clear()
+robot.bridge.ws = None
+robot.rooms.remove("42", "Lab")
 
 server.should_exit = True
 print(f"\n{sum(RESULTS)}/{len(RESULTS)} passed")

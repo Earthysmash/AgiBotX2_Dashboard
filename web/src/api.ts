@@ -168,6 +168,15 @@ export function send(method: "POST" | "DELETE", path: string, body?: unknown, co
 
 export const command = (action: string, body: object = {}) => send("POST", `/api/cmd/${action}`, body, true);
 
+/** POST a recording (the audio file's bytes, e.g. webm/opus from MediaRecorder) to the console. */
+export function upload(path: string, data: Blob) {
+  return fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": data.type || "application/octet-stream", "X-X2-Console": "1" },
+    body: data,
+  }).then(handle) as Promise<{ ok: true; message: string; [k: string]: unknown }>;
+}
+
 // AimDK map convention: u = ox + x*res, v = oy - y*res (pixels down, metres up)
 export const pxToM = (u: number, v: number, m: MapMeta): [number, number] => [(u - m.ox) / m.res, (m.oy - v) / m.res];
 export const mToPx = (x: number, y: number, m: MapMeta): [number, number] => [m.ox + x * m.res, m.oy - y * m.res];

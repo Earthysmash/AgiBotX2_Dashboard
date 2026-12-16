@@ -190,7 +190,7 @@ class Navigator:
         self.job = {"kind": kind, "name": name, "stops": stops, "stop_i": 0, "via_i": 0, "leg": None,
                     "state": "planning", "message": "", "started": time.time(), "ended": None, "task_id": None,
                     "paused": False, "cancel": False, "mode": self.cfg.get("planner", "console"), "blocked_at": None,
-                    "wall_hit": None}
+                    "wall_hit": None, "reached": -1}       # reached: index of the last stop arrived at (trip speech)
         self._task = asyncio.create_task(self._run(self.job))
         return self.job
 
@@ -356,6 +356,7 @@ class Navigator:
                         await self._cant_go(job, leg, stop, j, tid, result)
                         return
                     robot.set_pose(x, y, yaw, f"reached {stop['name']}" if j == len(leg["via"]) - 1 else "reached via-point")
+                job["reached"] = i
                 if i < n - 1 and stop.get("dwell", 0) > 0:
                     job["state"] = "dwell"
                     until = time.time() + float(stop["dwell"])

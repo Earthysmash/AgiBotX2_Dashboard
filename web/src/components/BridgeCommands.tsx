@@ -6,6 +6,9 @@
 // until the robot restarts. It goes through `bash -ic` so it gets the same environment as an interactive login
 // (~/.bashrc loads AgiBot's ROS discovery settings), plus AgiBot's message types (joints, speaker, speech, motions).
 // Its output goes to /dev/null; the only files are ros2 launch's own temporary parameter files in /tmp, as when started by hand.
+// min_qos_depth:=10: the bridge's own default keeps only the newest message per topic (depth 1), and the robot sends
+// its microphone sound two 30 ms pieces at a time, so about 15 % of it was lost (measured 2026-12-14). It is a
+// setting of this bridge process only; nothing on the robot changes.
 import { Check, Copy } from "lucide-react";
 import { useState } from "react";
 import { cx } from "../util";
@@ -28,7 +31,7 @@ const SOURCE = "source /opt/ros/humble/setup.bash; for f in /agibot/software/com
 /** (Re)start: stop any old bridge, start one with the robot's message types, print what runs after 5 s. */
 export const bridgeStart = (host: string) =>
   `ssh -t agi@${host} 'bash -ic ''pkill -x foxglove_bridge; sleep 1; ${SOURCE}; ` +
-  `setsid nohup ros2 launch foxglove_bridge foxglove_bridge_launch.xml > /dev/null 2>&1 < /dev/null & ` +
+  `setsid nohup ros2 launch foxglove_bridge foxglove_bridge_launch.xml min_qos_depth:=10 > /dev/null 2>&1 < /dev/null & ` +
   `sleep 5; pgrep -ax foxglove_bridge || echo bridge not running'''`;
 export const bridgeCheck = (host: string) => `ssh agi@${host} 'pgrep -ax foxglove_bridge || echo bridge not running'`;
 export const bridgeStop = (host: string) => `ssh agi@${host} 'pkill -x foxglove_bridge && echo bridge stopped || echo no bridge was running'`;

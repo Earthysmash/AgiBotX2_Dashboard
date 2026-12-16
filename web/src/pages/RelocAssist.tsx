@@ -29,7 +29,10 @@ export function useRelocAssist(active: boolean) {
   const [busy, setBusy] = useState<"" | "auto" | "snap" | "send">("");
 
   useEffect(() => {
-    if (!active) return;
+    if (!active) {
+      setScan(null);        // a scan kept from the trip that just ended stayed on the map where the robot was then
+      return;
+    }
     let gone = false;
     const load = () =>
       getJSON<RelocScan>("/api/reloc/scan")

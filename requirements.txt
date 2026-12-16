@@ -1,4 +1,8 @@
-fastapi>=0.110
+# AgiBot Console - every Python package it needs (Start-AgiBot-Console.bat installs these on the first run)
+fastapi>=0.110             # the console's web server
 uvicorn>=0.29
-pillow>=10
-websockets>=12
+websockets>=12             # the robot's camera bridge (foxglove_bridge)
+pillow>=10                 # maps and camera pictures
+numpy>=1.26                # microphone sound
+faster-whisper>=1.1        # speech to text (Whisper / Typhoon models, downloaded or converted on first use)
+opencv-python-headless>=4.9  # face greeting (OpenCV's YuNet face detector)
