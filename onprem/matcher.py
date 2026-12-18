@@ -102,15 +102,19 @@ class Prior:
     """What the leg odometry predicted, as a soft pull: moving sigma_xy (m) / sigma_th (rad) away from the prediction
     costs `weight` in score. A scan that clearly fits elsewhere still wins; one that fits several places about as well
     (a long corridor) stays with the odometry instead of wandering.
-    Not used by default: with biased odometry (steps a few % too long) it held back the corrections and the simulated
-    map ended 8.5 cm off instead of 3.6 cm. For the real robot's case - people in front of it - leaving out the points
-    on open floor (split_changes) was the fix, at no cost."""
+    Used for the heading only (HEADING_PRIOR): the leg odometry's heading comes from the IMU and held within ~1 deg over
+    the real "Lab" run, while the scan matcher - with a LiDAR that sees only +-45 deg ahead - picked a wrong rotation in
+    fast turns and kept it (51 deg off; with this prior 3.7 deg). A pull on the position held back the corrections of
+    biased odometry (simulated hall: 8.5 cm off instead of 3.6), so sigma_xy is infinite there."""
     sigma_xy: float = 0.05
     sigma_th: float = math.radians(1.0)
     weight: float = 0.005
 
     def cost(self, dx, dy, dth):
         return self.weight * ((dx / self.sigma_xy) ** 2 + (dy / self.sigma_xy) ** 2 + (dth / self.sigma_th) ** 2)
+
+
+HEADING_PRIOR = Prior(sigma_xy=float("inf"), sigma_th=math.radians(1.0), weight=0.005)
 
 
 def _objective(field, pts, pose, prior=None, center=None):

@@ -209,7 +209,7 @@ export function MapCanvas({ picking = false, onPose, height = "62vh", label, leg
       }
       if (v?.scan?.length) {
         g.fillStyle = COLORS.scan;
-        const r = Math.max(1.6, Math.min(3.2, cm.scale * 0.04));
+        const r = Math.max(1.2, Math.min(2.4, cm.scale * 0.025));     // small dots: the walls stay readable under them
         for (const p of v.scan) {
           const [a, b] = S(p[0], p[1]);
           g.beginPath();

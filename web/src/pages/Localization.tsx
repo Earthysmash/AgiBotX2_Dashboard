@@ -1,5 +1,5 @@
 import { Crosshair, LocateFixed, ScanSearch, Square } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Pose } from "../api";
 import { MapCanvas } from "../components/MapCanvas";
 import { Alert, Badge, Button, Card, CardHeader, Empty, Label, PageHeader, type Tone } from "../components/ui";
@@ -25,10 +25,13 @@ export function Localization() {
     }
   });
   const [placing, setPlacing] = useState(false);
+  const picked = useRef(false);                      // the operator chose in the list: leave their choice alone
   const maps = state?.maps ?? [];
+  const inUse = state?.localizing?.map;
   useEffect(() => {
-    if (maps.length && !maps.some((m) => m.name === choice)) setChoice(maps[0].name);
-  }, [maps, choice]);
+    if (!picked.current && inUse && maps.some((m) => m.name === inUse)) setChoice(inUse);   // show the map in use
+    else if (maps.length && !maps.some((m) => m.name === choice)) setChoice(maps[0].name);
+  }, [maps, choice, inUse]);
   useEffect(() => {
     try {
       sessionStorage.removeItem("x2-onprem-map");
@@ -67,7 +70,10 @@ export function Localization() {
                 <select
                   id="map-choice"
                   value={choice}
-                  onChange={(e) => setChoice(e.target.value)}
+                  onChange={(e) => {
+                    picked.current = true;
+                    setChoice(e.target.value);
+                  }}
                   className="h-11 w-full rounded-lg border border-gray-300 bg-transparent px-4 text-sm text-gray-800 shadow-theme-xs focus:border-brand-300 focus:outline-hidden focus:ring-3 focus:ring-brand-500/10 dark:border-gray-700 dark:bg-gray-900 dark:text-white/90"
                 >
                   {maps.map((m) => (

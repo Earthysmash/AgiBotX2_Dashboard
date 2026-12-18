@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 
 from .geometry import between, compose, wrap
-from .matcher import Field, global_search, match, split_changes
+from .matcher import HEADING_PRIOR, Field, global_search, match, split_changes
 
 GOOD_SCORE, GOOD_INLIERS = 0.35, 0.40
 TRACK_LIN, TRACK_ANG = 0.25, math.radians(6)
@@ -52,7 +52,7 @@ class Localizer:
         if self.status == "tracking":     # the pose is good: points on open floor are things that came after mapping
             pts, n = split_changes(self.field, scan.points, pred)   # (people, moved furniture) - left out of the fit
             self.changed = n / max(1, len(scan.points))
-            m = match(self.field, pts, pred, TRACK_LIN, TRACK_ANG, max_points=TRACK_POINTS)
+            m = match(self.field, pts, pred, TRACK_LIN, TRACK_ANG, max_points=TRACK_POINTS, prior=HEADING_PRIOR)
             good = self.changed <= MAX_CHANGED
             if good:
                 m.pose = (pred[0] + BLEND * (m.pose[0] - pred[0]), pred[1] + BLEND * (m.pose[1] - pred[1]),

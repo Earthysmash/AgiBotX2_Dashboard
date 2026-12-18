@@ -60,7 +60,14 @@ one.insert((0.0, 0.0, 0.0), np.array([[3.0, 0.0]]), (0.0, 0.0))
 pic = one.image()
 r, c = one.l.shape[0] - 1 - one.cell_of([[3.01, 0.01]])[1][0], one.cell_of([[3.01, 0.01]])[0][0]
 rf, cf = one.l.shape[0] - 1 - one.cell_of([[1.5, 0.01]])[1][0], one.cell_of([[1.5, 0.01]])[0][0]
-check("a wall seen once is faint, a floor crossed once stays unknown", 150 < int(pic[r, c]) < 205 and int(pic[rf, cf]) == 205,
+check("a wall seen once is not drawn, a floor crossed once stays unknown", int(pic[r, c]) == 205 and int(pic[rf, cf]) == 205,
       f"wall {int(pic[r, c])}, floor {int(pic[rf, cf])}")
+speck = OccupancyGrid(0.05, size_m=10.0)
+for _ in range(4):                                       # a lone cell seen many times next to a real wall seen as often
+    speck.insert((0.0, 0.0, 0.0), np.vstack(([[2.0, 3.0]], [[4.0, y] for y in np.arange(-1, 1, 0.05)])), (0.0, 0.0))
+pic = speck.image()
+cell = lambda x, y: (speck.l.shape[0] - 1 - speck.cell_of([[x, y]])[1][0], speck.cell_of([[x, y]])[0][0])
+check("a lone cell is a speck, not a wall; the wall line is drawn", int(pic[cell(2.01, 3.01)]) == 205 and int(pic[cell(4.01, 0.01)]) < 60,
+      f"speck {int(pic[cell(2.01, 3.01)])}, wall {int(pic[cell(4.01, 0.01)])}")
 
 done()

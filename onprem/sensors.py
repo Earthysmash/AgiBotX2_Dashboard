@@ -14,6 +14,7 @@ import bisect
 import math
 from dataclasses import dataclass
 
+import cv2
 import numpy as np
 
 from . import robot_model as rm
@@ -142,6 +143,31 @@ class Band:
     nearest_deg: float = 0.5  # then only the nearest point in each 0.5 deg direction, like a 2D laser scanner: desk
                               # tops, chair seats and whatever is behind the first obstacle no longer fill the map with
                               # blobs (real "Lab" run: walls 23 m2 -> 4 m2). 0 = keep every point.
+    lonely: bool = True       # drop lone points: before that step, points with no other within +-10 cm (LiDAR noise,
+                              # edge echoes - one could be "the nearest" in its direction); after it, points with fewer
+                              # than 2 others within +-15 cm (a lone chair leg, a stray echo: specks on the map)
+
+
+def drop_lonely(points, cell=0.05, reach=2, min_neighbours=1):
+    """Keep the points with at least min_neighbours others within +-reach cells (a square, cell metres each)."""
+    if len(points) == 0:
+        return points
+    k = np.floor(points[:, :2] / cell).astype(np.int64)
+    ij = k - (k.min(axis=0) - reach)
+    img = np.zeros((int(ij[:, 1].max()) + reach + 1, int(ij[:, 0].max()) + reach + 1), np.float32)
+    np.add.at(img, (ij[:, 1], ij[:, 0]), 1.0)
+    count = cv2.boxFilter(img, -1, (2 * reach + 1, 2 * reach + 1), normalize=False, borderType=cv2.BORDER_CONSTANT)
+    return points[count[ij[:, 1], ij[:, 0]] - 1 >= min_neighbours - 1e-3]
+
+
+def scan_points(points, sensor, band):
+    """Level band points (one per 5 cm, robot frame) -> the scan used for maps and matching."""
+    if band.lonely:
+        points = drop_lonely(points, band.cell, reach=2, min_neighbours=1)
+    points = nearest_per_direction(points, sensor, band.nearest_deg)
+    if band.lonely:
+        points = drop_lonely(points, band.cell, reach=3, min_neighbours=2)
+    return points.astype(np.float32)
 
 
 def nearest_per_direction(points, sensor, step_deg):
@@ -165,7 +191,7 @@ def band_points(cloud_cm, sensor, band=Band()):
     rng = np.hypot(c[:, 0] - sensor[0], c[:, 1] - sensor[1])
     keep = ((c[:, 2] >= band.min_h) & (c[:, 2] <= band.max_h) & (rng >= band.min_range) & (rng <= band.max_range)
             & ~in_body(c[:, 0], c[:, 1]))
-    return nearest_per_direction(thin(c[keep, :2], band.cell), sensor, band.nearest_deg).astype(np.float32)
+    return scan_points(thin(c[keep, :2], band.cell), sensor, band)
 
 
 class ScanBuilder:
@@ -201,8 +227,7 @@ class ScanBuilder:
         zf = dz + self.sensor_h                         # height above the floor
         keep = ((zf >= b.min_h) & (zf <= b.max_h) & (rng >= b.min_range) & (rng <= b.max_range)
                 & ~in_body(bx, by))
-        points = thin(np.column_stack((bx[keep], by[keep])), b.cell)
-        points = nearest_per_direction(points, (lx, ly), b.nearest_deg).astype(np.float32)
+        points = scan_points(thin(np.column_stack((bx[keep], by[keep])), b.cell), (lx, ly), b)
         cloud = None
         if keep_cloud:
             k = (zf > -0.3) & (zf < 2.5) & (rng >= b.min_range) & (rng <= b.max_range)

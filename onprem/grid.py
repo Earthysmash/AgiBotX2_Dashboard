@@ -144,10 +144,13 @@ class OccupancyGrid:
         """uint8 picture, top row = largest y: free 254, unknown 205, walls 0, shades in between."""
         r0, r1, c0, c1 = box or (0, self.l.shape[0], 0, self.l.shape[1])
         l = self.l[r0:r1, c0:c1]
-        # walls show once seen more than once (a single hit stays faint), free floor once more than one ray crossed it
-        # (a lone ray through a gap would draw a thin streak into the unknown)
-        img = np.where(l >= 0, 205.0 - 205.0 * np.clip((l - 0.6) / 1.9, 0.0, 1.0),
-                       205.0 + 49.0 * np.clip((-l - 0.8) / 1.2, 0.0, 1.0))
+        # walls show once seen more than once and only with a wall cell next to them (a single hit or a lone cell is a
+        # speck, not a wall); free floor once more than one ray crossed it (a lone ray through a gap would draw a streak)
+        wall = np.clip((l - 1.0) / 1.5, 0.0, 1.0)
+        some = (wall > 0).astype(np.float32)
+        alone = cv2.boxFilter(some, -1, (3, 3), normalize=False, borderType=cv2.BORDER_CONSTANT) - some < 0.5
+        wall[(some > 0) & alone] = 0.0
+        img = np.where(l >= 0, 205.0 - 205.0 * wall, 205.0 + 49.0 * np.clip((-l - 0.8) / 1.2, 0.0, 1.0))
         return np.ascontiguousarray(np.flipud(img.astype(np.uint8)))
 
     def png(self, crop=True):

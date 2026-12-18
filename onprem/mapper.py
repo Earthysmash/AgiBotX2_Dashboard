@@ -10,7 +10,7 @@ import math
 
 from .geometry import between, compose
 from .grid import OccupancyGrid
-from .matcher import Field, match, split_changes
+from .matcher import HEADING_PRIOR, Field, match, split_changes
 
 MIN_SCORE, MIN_INLIERS = 0.30, 0.35     # a weaker fit keeps the odometry's prediction for that sweep
 LIN_WINDOW, ANG_WINDOW = 0.35, math.radians(10)
@@ -41,9 +41,8 @@ class Mapper:
                 self.field, self.field_version = Field.from_grid(self.grid, self.sigma, with_free=True), self.grid.version
             pts, n = split_changes(self.field, scan.points, pose)   # people walking through: not matched
             self.changed = n / max(1, len(scan.points))
-            # no odometry Prior here: with biased odometry it held back the corrections (8.5 cm instead of 3.6 cm off
-            # in the simulated hall)
-            m = match(self.field, pts, pose, LIN_WINDOW, ANG_WINDOW)
+            # the heading leans on the IMU-based odometry (fast turns no longer swing the map); the position does not
+            m = match(self.field, pts, pose, LIN_WINDOW, ANG_WINDOW, prior=HEADING_PRIOR)
             self.score, self.inliers = m.score, m.inliers
             if m.score >= MIN_SCORE and m.inliers >= MIN_INLIERS:
                 pose = m.pose

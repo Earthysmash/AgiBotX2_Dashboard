@@ -110,7 +110,10 @@ check("recordings keep heights above the floor (cm)", z_cm.min() >= -30 and z_cm
 again = band_points(scan.cloud, scan.sensor)
 gap1 = max(float(np.linalg.norm(scan.points - p, axis=1).min()) for p in again)
 gap2 = max(float(np.linalg.norm(again - p, axis=1).min()) for p in scan.points)
-check("a recording re-cut gives the same scan, to the 5 cm cell", len(again) > 0 and gap1 <= 0.051 and gap2 <= 0.071,
+# (the recording keeps centimetres: at the wall's ends the lone-point and nearest-point steps may pick a neighbour)
+check("a recording re-cut gives the same wall", len(again) > 0 and np.all(np.abs(again[:, 0] - 3.0) < 0.06)
+      and abs(len(again) - len(scan.points)) <= 0.15 * len(scan.points) and gap2 <= 0.071
+      and abs(again[:, 1].min() - scan.points[:, 1].min()) <= 0.11 and abs(again[:, 1].max() - scan.points[:, 1].max()) <= 0.11,
       f"{len(again)} vs {len(scan.points)} points, gaps {gap1:.3f} / {gap2:.3f} m")
 low = band_points(scan.cloud, scan.sensor, Band(min_h=1.95, max_h=2.0))
 check("another height band can be cut from a recording", 0 < len(low) < len(scan.points))
@@ -124,5 +127,15 @@ near = nearest_per_direction(pts, (0.0, 0.0), 0.5)
 check("nearest point per direction: what is behind it is dropped", len(near) == 3
       and [2.0, 0.0] in near.tolist() and [3.0, 0.0] not in near.tolist() and [5.0, 0.01] not in near.tolist(), f"{near.tolist()}")
 check("nearest per direction off (0 deg) keeps everything", len(nearest_per_direction(pts, (0.0, 0.0), 0)) == 5)
+
+# lone points: LiDAR noise and stray echoes are dropped, walls and furniture edges kept
+from onprem.sensors import drop_lonely  # noqa: E402
+wall_line = np.array([[3.0, y] for y in np.arange(-1.0, 1.0, 0.05)])
+stray = np.array([[1.2, 0.4], [5.0, -2.0]])
+kept = drop_lonely(np.vstack((wall_line, stray)), reach=3, min_neighbours=2)
+check("lone points are dropped, a wall line is kept", len(kept) == len(wall_line) and not any((kept == s_).all(1).any() for s_ in stray),
+      f"{len(kept)} kept of {len(wall_line) + len(stray)}")
+check("a small cluster (chair-leg sized, 3 points) survives the first, gentler pass",
+      len(drop_lonely(np.array([[1.0, 1.0], [1.05, 1.0], [1.0, 1.05]]), reach=2, min_neighbours=1)) == 3)
 
 done()
