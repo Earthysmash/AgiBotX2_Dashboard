@@ -117,4 +117,12 @@ check("another height band can be cut from a recording", 0 < len(low) < len(scan
 check("thin keeps one point per cell", len(thin(np.array([[0.01, 0.01], [0.02, 0.03], [0.07, 0.01]]), 0.05)) == 2)
 check("an empty sweep gives no scan", builder.build(6.0, np.zeros((0, 3), np.float32), T_OI.t, (0, 0, 0, 1)) is None)
 
+# like a 2D laser scanner: only the nearest point in each direction (what stands behind it is not drawn)
+from onprem.sensors import nearest_per_direction  # noqa: E402
+pts = np.array([[2.0, 0.0], [3.0, 0.0], [5.0, 0.01], [2.0, 1.0], [4.0, 2.5]], np.float32)   # (4, 2.5): its own direction
+near = nearest_per_direction(pts, (0.0, 0.0), 0.5)
+check("nearest point per direction: what is behind it is dropped", len(near) == 3
+      and [2.0, 0.0] in near.tolist() and [3.0, 0.0] not in near.tolist() and [5.0, 0.01] not in near.tolist(), f"{near.tolist()}")
+check("nearest per direction off (0 deg) keeps everything", len(nearest_per_direction(pts, (0.0, 0.0), 0)) == 5)
+
 done()

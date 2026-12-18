@@ -137,8 +137,24 @@ class Band:
     min_h: float = 0.25      # keep what stands this high above the floor ... (lower: floor bumps, cables)
     max_h: float = 1.80      # ... up to this high (higher: ceiling, lights)
     min_range: float = 0.35  # from the LiDAR, m
-    max_range: float = 25.0
+    max_range: float = 15.0
     cell: float = 0.05       # one point per 5 cm
+    nearest_deg: float = 0.5  # then only the nearest point in each 0.5 deg direction, like a 2D laser scanner: desk
+                              # tops, chair seats and whatever is behind the first obstacle no longer fill the map with
+                              # blobs (real "Lab" run: walls 23 m2 -> 4 m2). 0 = keep every point.
+
+
+def nearest_per_direction(points, sensor, step_deg):
+    """The nearest point in each step_deg direction seen from the LiDAR (points: (N, 2) robot frame)."""
+    if step_deg <= 0 or len(points) == 0:
+        return points
+    rel = points - np.asarray(sensor, dtype=points.dtype)
+    d = np.hypot(rel[:, 0], rel[:, 1])
+    b = np.floor((np.arctan2(rel[:, 1], rel[:, 0]) + math.pi) / math.radians(step_deg)).astype(np.int64)
+    order = np.lexsort((d, b))
+    first = np.ones(len(order), bool)
+    first[1:] = b[order[1:]] != b[order[:-1]]
+    return points[np.sort(order[first])]
 
 
 def band_points(cloud_cm, sensor, band=Band()):
@@ -149,7 +165,7 @@ def band_points(cloud_cm, sensor, band=Band()):
     rng = np.hypot(c[:, 0] - sensor[0], c[:, 1] - sensor[1])
     keep = ((c[:, 2] >= band.min_h) & (c[:, 2] <= band.max_h) & (rng >= band.min_range) & (rng <= band.max_range)
             & ~in_body(c[:, 0], c[:, 1]))
-    return thin(c[keep, :2], band.cell).astype(np.float32)
+    return nearest_per_direction(thin(c[keep, :2], band.cell), sensor, band.nearest_deg).astype(np.float32)
 
 
 class ScanBuilder:
@@ -185,7 +201,8 @@ class ScanBuilder:
         zf = dz + self.sensor_h                         # height above the floor
         keep = ((zf >= b.min_h) & (zf <= b.max_h) & (rng >= b.min_range) & (rng <= b.max_range)
                 & ~in_body(bx, by))
-        points = thin(np.column_stack((bx[keep], by[keep])), b.cell).astype(np.float32)
+        points = thin(np.column_stack((bx[keep], by[keep])), b.cell)
+        points = nearest_per_direction(points, (lx, ly), b.nearest_deg).astype(np.float32)
         cloud = None
         if keep_cloud:
             k = (zf > -0.3) & (zf < 2.5) & (rng >= b.min_range) & (rng <= b.max_range)

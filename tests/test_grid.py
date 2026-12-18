@@ -54,4 +54,13 @@ check("picture: walls dark, free light, unknown grey", int(img.min()) < 60 and i
 png, pmeta = g.png()
 check("the live picture says where it sits", pmeta["width"] > 0 and abs(pmeta["origin"][0] - g.ox) < 50)
 
+# the picture: a wall seen once stays faint, a floor crossed by one ray stays unknown (no streaks into the unknown)
+one = OccupancyGrid(0.05, size_m=10.0)
+one.insert((0.0, 0.0, 0.0), np.array([[3.0, 0.0]]), (0.0, 0.0))
+pic = one.image()
+r, c = one.l.shape[0] - 1 - one.cell_of([[3.01, 0.01]])[1][0], one.cell_of([[3.01, 0.01]])[0][0]
+rf, cf = one.l.shape[0] - 1 - one.cell_of([[1.5, 0.01]])[1][0], one.cell_of([[1.5, 0.01]])[0][0]
+check("a wall seen once is faint, a floor crossed once stays unknown", 150 < int(pic[r, c]) < 205 and int(pic[rf, cf]) == 205,
+      f"wall {int(pic[r, c])}, floor {int(pic[rf, cf])}")
+
 done()

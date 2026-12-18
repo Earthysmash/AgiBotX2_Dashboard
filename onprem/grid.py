@@ -12,7 +12,8 @@ import numpy as np
 
 from .geometry import to_world
 
-HIT, MISS = 0.85, -0.4          # log-odds added per sweep: a point in the cell / a ray through it
+HIT, MISS = 0.85, -0.6          # log-odds added per sweep: a point in the cell / a ray through it (a ray clears a
+                                # little faster than a hit fills: people passing and one-off reflections fade)
 L_MIN, L_MAX = -4.0, 4.5
 OCC_L, FREE_L = 0.6, -0.6       # above OCC_L counts as a wall or obstacle, below FREE_L as free; unknown in between
 STRONG_L, WEAK_WEIGHT = 1.5, 0.6  # seen occupied twice or more: full weight when matching; once: 0.6
@@ -143,7 +144,10 @@ class OccupancyGrid:
         """uint8 picture, top row = largest y: free 254, unknown 205, walls 0, shades in between."""
         r0, r1, c0, c1 = box or (0, self.l.shape[0], 0, self.l.shape[1])
         l = self.l[r0:r1, c0:c1]
-        img = np.where(l >= 0, 205.0 - 205.0 * np.minimum(l / 2.5, 1.0), 205.0 + 49.0 * np.minimum(-l / 1.5, 1.0))
+        # walls show once seen more than once (a single hit stays faint), free floor once more than one ray crossed it
+        # (a lone ray through a gap would draw a thin streak into the unknown)
+        img = np.where(l >= 0, 205.0 - 205.0 * np.clip((l - 0.6) / 1.9, 0.0, 1.0),
+                       205.0 + 49.0 * np.clip((-l - 0.8) / 1.2, 0.0, 1.0))
         return np.ascontiguousarray(np.flipud(img.astype(np.uint8)))
 
     def png(self, crop=True):

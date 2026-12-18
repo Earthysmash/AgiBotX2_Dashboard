@@ -14,7 +14,8 @@ from .matcher import Field, match, split_changes
 
 MIN_SCORE, MIN_INLIERS = 0.30, 0.35     # a weaker fit keeps the odometry's prediction for that sweep
 LIN_WINDOW, ANG_WINDOW = 0.35, math.radians(10)
-INSERT_MOVE, INSERT_TURN, INSERT_EVERY_S = 0.10, math.radians(3), 2.0
+INSERT_MOVE, INSERT_TURN, INSERT_EVERY_S = 0.10, math.radians(3), 5.0   # standing still: a sweep every 5 s
+# (every 2 s thickened the walls with each small wobble of the pose)
 FIRST_SWEEPS = 1    # the first sweep starts the map; every later one is matched first (adding a few unmatched ones
                     # tilted the whole map by the odometry's error - 15 cm off in the simulated hall)
 
