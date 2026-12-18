@@ -42,4 +42,21 @@ seen = [other.status for s in elsewhere if other.add(s) or True]
 check("sweeps from somewhere else end as lost", seen[-1] == "lost" and "tracking" not in seen, f"{seen}")
 check("lost keeps following the odometry", other.pose is not None)
 
+# people come and stand in front of the robot after mapping: it keeps tracking and says how much of the view changed
+crowded = Localizer(grid, "hall")
+crowded.set_pose(walk[0])
+odom2 = sim.odometry(walk, seed=9)
+worst, changed = 0.0, []
+for i, (tp, op) in enumerate(zip(walk, odom2)):
+    pts = sim.raycast(tp, rng=rng)
+    if i > 5:                                                         # a group 1.2-1.6 m ahead, from the 6th sweep on
+        pts = np.vstack((pts, [[1.2 + 0.08 * a, -0.4 + 0.08 * b] for a in range(5) for b in range(10)]))
+    pose = crowded.add(sim.Scan(3000.0 + i, op, pts.astype(np.float32), (0.0, 0.0)))
+    if i > 8:
+        worst = max(worst, sim.pose_error(pose, tp)[0])
+        changed.append(crowded.changed or 0.0)
+check("people in front: still tracking, and the share not on the map is reported",
+      worst < 0.05 and crowded.status == "tracking" and 0.03 < float(np.median(changed)) < 0.5,
+      f"worst {worst * 100:.1f} cm, changed median {np.median(changed):.0%}")
+
 done()

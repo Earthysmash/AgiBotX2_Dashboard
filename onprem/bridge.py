@@ -56,6 +56,8 @@ class ReadOnlyBridge:
         self.stats = {t: TopicStats() for t in self.handlers}
         self.topics_seen = 0
         self.errors = {}                            # topic -> last decode / handler problem
+        self.connects = 0                           # sessions opened (more than 1 = the link dropped and came back)
+        self.last_drop = ""                         # why the last session ended
         self._connect = connect
         self._stop = False
 
@@ -78,13 +80,17 @@ class ReadOnlyBridge:
             try:
                 self.status, self.detail = "connecting", self.url
                 async with self._connect(self.url) as ws:
+                    self.connects += 1
                     await self.session(ws)
                 if self.status not in ("kicked",):
                     self.status, self.detail = "offline", "the bridge closed the connection"
+                self.last_drop = f"{time.strftime('%H:%M:%S')} {self.detail}"
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self.status, self.detail = "offline", f"{exc.__class__.__name__}: {exc}"[:200]
+                if self.connects:
+                    self.last_drop = f"{time.strftime('%H:%M:%S')} {self.detail}"
             if self._stop:
                 break
             await asyncio.sleep(RETRY_S)

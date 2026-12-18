@@ -10,7 +10,7 @@ import math
 
 from .geometry import between, compose
 from .grid import OccupancyGrid
-from .matcher import Field, match
+from .matcher import Field, match, split_changes
 
 MIN_SCORE, MIN_INLIERS = 0.30, 0.35     # a weaker fit keeps the odometry's prediction for that sweep
 LIN_WINDOW, ANG_WINDOW = 0.35, math.radians(10)
@@ -29,7 +29,7 @@ class Mapper:
         self.field, self.field_version = None, -1
         self.last_insert = None         # (t, pose)
         self.sweeps = self.inserted = self.matched = self.weak = 0
-        self.score = self.inliers = None
+        self.score = self.inliers = self.changed = None
 
     def add(self, scan):
         """Place one Scan on the map and add it; returns its pose on the map."""
@@ -37,8 +37,12 @@ class Mapper:
         pose = (0.0, 0.0, 0.0) if self.pose is None else compose(self.pose, between(self.odom, scan.odom))
         if self.inserted >= FIRST_SWEEPS and len(scan.points) >= 30:
             if self.field is None or self.field_version != self.grid.version:
-                self.field, self.field_version = Field.from_grid(self.grid, self.sigma), self.grid.version
-            m = match(self.field, scan.points, pose, LIN_WINDOW, ANG_WINDOW)
+                self.field, self.field_version = Field.from_grid(self.grid, self.sigma, with_free=True), self.grid.version
+            pts, n = split_changes(self.field, scan.points, pose)   # people walking through: not matched
+            self.changed = n / max(1, len(scan.points))
+            # no odometry Prior here: with biased odometry it held back the corrections (8.5 cm instead of 3.6 cm off
+            # in the simulated hall)
+            m = match(self.field, pts, pose, LIN_WINDOW, ANG_WINDOW)
             self.score, self.inliers = m.score, m.inliers
             if m.score >= MIN_SCORE and m.inliers >= MIN_INLIERS:
                 pose = m.pose

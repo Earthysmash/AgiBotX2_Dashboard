@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import math
 
-from .geometry import between, compose
-from .matcher import Field, global_search, match
+from .geometry import between, compose, wrap
+from .matcher import Field, global_search, match, split_changes
 
 GOOD_SCORE, GOOD_INLIERS = 0.35, 0.40
 TRACK_LIN, TRACK_ANG = 0.25, math.radians(6)
@@ -18,6 +18,10 @@ START_LIN, START_ANG = 0.60, math.radians(20)    # right after placing by hand: 
 LOST_AFTER = 8                                    # poor fits in a row
 CONFIDENT_MARGIN = 0.03                           # locate: the best must beat the next different spot by this much
 PATH_MAX = 5000
+MAX_CHANGED = 0.5                                 # more of a sweep than this on open floor: not a fit, whatever is left
+TRACK_POINTS = 1200                               # points used per sweep while tracking (fewer: the pose jitters more)
+BLEND = 0.5      # while tracking, move this far from the odometry's prediction toward each match: halves the sweep-to-sweep
+                 # jitter (+-5 cm standing on the real robot); on a fixed map a lag cannot build up (the next match pulls it)
 
 
 class Localizer:
@@ -29,6 +33,7 @@ class Localizer:
         self.status = "not placed"       # not placed / checking / tracking / uncertain / lost
         self.weak = 0
         self.score = self.inliers = None
+        self.changed = None              # share of the last sweep's points on open floor of the map (people, moved things)
         self.checking = False
         self.path = []
 
@@ -44,10 +49,20 @@ class Localizer:
         if self.pose is None:
             return None
         pred = self.pose if self.odom is None else compose(self.pose, between(self.odom, scan.odom))
-        lin, ang = (START_LIN, START_ANG) if self.checking else (TRACK_LIN, TRACK_ANG)
-        m = match(self.field, scan.points, pred, lin, ang)
+        if self.status == "tracking":     # the pose is good: points on open floor are things that came after mapping
+            pts, n = split_changes(self.field, scan.points, pred)   # (people, moved furniture) - left out of the fit
+            self.changed = n / max(1, len(scan.points))
+            m = match(self.field, pts, pred, TRACK_LIN, TRACK_ANG, max_points=TRACK_POINTS)
+            good = self.changed <= MAX_CHANGED
+            if good:
+                m.pose = (pred[0] + BLEND * (m.pose[0] - pred[0]), pred[1] + BLEND * (m.pose[1] - pred[1]),
+                          wrap(pred[2] + BLEND * wrap(m.pose[2] - pred[2])))
+        else:                            # placed by hand, uncertain or lost: every point counts, wider search when unsure
+            wide = self.checking or self.status == "lost"
+            m = match(self.field, scan.points, pred, START_LIN if wide else TRACK_LIN, START_ANG if wide else TRACK_ANG)
+            self.changed, good = None, True
         self.score, self.inliers = m.score, m.inliers
-        if m.score >= GOOD_SCORE and m.inliers >= GOOD_INLIERS:
+        if good and m.score >= GOOD_SCORE and m.inliers >= GOOD_INLIERS:
             self.pose, self.weak, self.status, self.checking = m.pose, 0, "tracking", False
         else:
             self.pose = pred

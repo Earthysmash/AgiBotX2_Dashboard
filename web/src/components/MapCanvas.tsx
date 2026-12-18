@@ -15,10 +15,14 @@ type Props = {
   legend?: boolean;
 };
 
+/** the AgiBot Console's map colours (x2console/mapview.py): brand-blue walls, white / dark free space, unexplored
+ *  transparent so the dot grid shows through */
+export const WALL = { light: "#465FFF", dark: "#7592FF" };
+
 /** gray value of the map picture (free 254, unknown 205, walls 0) -> colour, as the AgiBot Console draws maps */
 function palette(dark: boolean) {
   const free = dark ? [29, 41, 57] : [255, 255, 255];
-  const wall = dark ? [228, 231, 236] : [52, 64, 84];
+  const wall = dark ? [117, 146, 255] : [70, 95, 255];
   const lut = new Uint8ClampedArray(256 * 4);
   for (let v = 0; v < 256; v++) {
     let c = free;
@@ -389,7 +393,7 @@ export function MapCanvas({ picking = false, onPose, height = "62vh", label, leg
             { label: "Robot", color: COLORS.robot },
             { label: "Path", color: COLORS.path },
             { label: "LiDAR now", color: COLORS.scan },
-            { label: "Walls", color: dark ? "#E4E7EC" : "#344054" },
+            { label: "Walls", color: dark ? WALL.dark : WALL.light },
           ].map((it) => (
             <span key={it.label} className="flex items-center gap-2 text-theme-xs text-gray-500 dark:text-gray-400">
               <span className="h-2.5 w-2.5 rounded-full" style={{ background: it.color }} />

@@ -138,24 +138,69 @@ check("idle: the live sweep is drawn around the robot", v["frame"] == "robot" an
 pts = np.array([[3.0, y, 0.5] for y in np.arange(-1, 1, 0.05)], np.float32)
 eng.process_sweep(1.0, pts, np.array([0.0, 0.0, 0.92]), np.array([0.0, 0.0, 0.0, 1.0]))
 check("a raw sweep goes through the 3D -> 2D builder", eng.counters["sweeps"] > 0 and eng.counters["ms"] >= 0)
+def sweep_at(stamp):
+    return {"header": {"stamp": {"sec": int(stamp), "nanosec": int(round((stamp % 1) * 1e9))}}, "fields": [], "width": 0,
+            "height": 0, "point_step": 0, "row_step": 0, "data": b""}
+
+
+def odom_at(stamp):
+    return {"header": {"stamp": {"sec": int(stamp), "nanosec": int(round((stamp % 1) * 1e9))}},
+            "pose": {"pose": {"position": {"x": 0, "y": 0, "z": 0.9}, "orientation": {"x": 0, "y": 0, "z": 0, "w": 1}}}}
+
+
+def drain(e):
+    n = 0
+    while not e._q.empty():
+        e._q.get_nowait()
+        n += 1
+    return n
+
+
+# what the real robot does on subscribing (2026-12-18): the LiDAR topic keeps a history, so ~10 sweeps from the last
+# ~5 s arrive at once, before any odometry; then live sweeps ~0.1 s behind the newest odometry
 eng2 = Engine(tempfile.mkdtemp(), "ws://127.0.0.1:9", start_worker=False)
-sweep = {"header": {"stamp": {"sec": 500, "nanosec": 0}}, "fields": [], "width": 0, "height": 0, "point_step": 0,
-         "row_step": 0, "data": b""}
-eng2.on_cloud(sweep, 50.1)
-check("a sweep with no odometry for its time is counted, not queued", eng2.counters["no_odometry"] == 1
-      and eng2._q.qsize() == 0)
-eng2.on_odom({"header": {"stamp": {"sec": 100, "nanosec": 0}},
-              "pose": {"pose": {"position": {"x": 0, "y": 0, "z": 0.9}, "orientation": {"x": 0, "y": 0, "z": 0, "w": 1}}}}, 50.0)
-eng2.on_cloud(sweep, 50.1)
-check("boards with different clocks: sweeps are paired with odometry by arrival time", eng2._q.qsize() == 1
-      and "clock" in eng2.clock_note, eng2.clock_note)
+now = 1000.0
+for k in range(10):
+    eng2.on_cloud(sweep_at(now - 5.0 + 0.5 * k), now)
+check("sweeps replayed on subscribing are skipped quietly", eng2.counters["replayed"] == 10
+      and eng2.counters["no_odometry"] == 0 and eng2._q.empty(), f"{eng2.counters}")
+queued = 0
+for i in range(60):                                  # 6 s live: odometry every 0.1 s, a sweep every 0.3 s
+    t = now + 0.1 * i
+    eng2.on_odom(odom_at(t - 0.005), t)
+    if i % 3 == 2:
+        eng2.on_cloud(sweep_at(t - 0.1), t)
+        queued += drain(eng2)
+check("live sweeps are paired with their odometry", queued == 20 and eng2.counters["no_odometry"] == 0
+      and not eng2.clock_note, f"{queued} queued, {eng2.counters}, skew {eng2.skew()}")
+eng2.on_cloud(sweep_at(now + 6.0 - 3.0), now + 6.0)  # an old sweep again (a reconnect replays history)
+check("a replay after reconnecting is skipped too", eng2.counters["replayed"] == 11 and eng2._q.empty())
+
+eng3 = Engine(tempfile.mkdtemp(), "ws://127.0.0.1:9", start_worker=False)   # the LiDAR board's clock 3 s ahead
+queued = 0
+for i in range(150):                                 # 15 s: 50 sweeps; the first ~20 (6 s) teach the clock difference
+    t = now + 0.1 * i
+    eng3.on_odom(odom_at(t - 0.005), t)
+    if i % 3 == 2:
+        eng3.on_cloud(sweep_at(t - 0.1 + 3.0), t)
+        queued += drain(eng3)
+check("boards with different clocks: corrected once both streams ran a little", queued >= 30 and "clock" in eng3.clock_note
+      and abs(eng3.skew() - 3.0) < 0.15, f"{queued} queued, skew {eng3.skew()}, {eng3.counters}")
+st3 = eng3.state()["counters"]
+check("the page is only warned about recent unpaired sweeps", st3["no_odometry"] > 0 and st3["no_odometry_recent"] == 0
+      if eng3.no_odom_at and time.time() - eng3.no_odom_at[-1] > 10 else True)
+# the robot sends its two mounting transforms in separate /tf_static messages (one per board)
 eng.on_tf_static({"transforms": [{"header": {"frame_id": "torso_link"}, "child_frame_id": "lidar_chest_front",
                                   "transform": {"translation": {"x": 0.1026, "y": 0.0, "z": 0.1816},
-                                                "rotation": {"x": -0.70711, "y": 0.0, "z": 0.0, "w": 0.70711}}},
+                                                "rotation": {"x": -0.70711, "y": 0.0, "z": 0.0, "w": 0.70711}}}]}, 51.0)
+check("half of the mounting is not yet 'read from the robot'", req("/api/state")[1]["frames"] == "built-in values")
+eng.on_tf_static({"transforms": [{"header": {"frame_id": "base_link"}, "child_frame_id": "pelvis",
+                                  "transform": {"translation": {"x": 0, "y": 0, "z": 0}, "rotation": {"x": 0, "y": 0, "z": 0, "w": 1}}},
                                  {"header": {"frame_id": "lidar_chest_front"}, "child_frame_id": "lidar_imu_chest_front",
                                   "transform": {"translation": {"x": -0.0112, "y": 0.0045, "z": 0.0157},
-                                                "rotation": {"x": 0.49707, "y": -0.50439, "z": -0.49729, "w": 0.50122}}}]}, 51.0)
-check("the robot's own mounting is used once received", req("/api/state")[1]["frames"] == "read from the robot")
+                                                "rotation": {"x": 0.49707, "y": -0.50439, "z": -0.49729, "w": 0.50122}}}]}, 51.1)
+check("the robot's own mounting is used once both parts came, in any messages", req("/api/state")[1]["frames"] == "read from the robot"
+      and abs(eng.builder.T_LT.inverse().t[2] - 0.1816) < 1e-9)
 
 server.should_exit = True
 done()

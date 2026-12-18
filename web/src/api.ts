@@ -4,12 +4,12 @@ export type Pose = [number, number, number];
 
 export type Bridge = {
   url: string; status: string; detail: string; topics: number; lidar_topic: string;
-  lidar_hz: number; odom_hz: number; errors: Record<string, string>;
+  lidar_hz: number; odom_hz: number; errors: Record<string, string>; connects: number; last_drop: string;
 };
 
 export type MappingState = {
   name: string; sweeps: number; added: number; matched: number; weak: number; matched_share: number | null;
-  path_m: number; score: number | null; inliers: number | null; recorded: number;
+  path_m: number; score: number | null; inliers: number | null; recorded: number; changed: number | null;
 };
 
 export type LocateResult = {
@@ -19,7 +19,7 @@ export type LocateResult = {
 
 export type LocalizingState = {
   map: string; status: "not placed" | "checking" | "tracking" | "uncertain" | "lost"; score: number | null;
-  inliers: number | null; pose: Pose | null; placing: boolean; locate: LocateResult | null;
+  inliers: number | null; changed: number | null; pose: Pose | null; placing: boolean; locate: LocateResult | null;
 };
 
 export type SavedMap = { name: string; saved: string | null; size_m: [number, number] | null; built: string | null };
@@ -33,7 +33,7 @@ export type State = {
   sensor_h: number | null;
   mode: "idle" | "mapping" | "localizing";
   name: string | null;
-  counters: { sweeps: number; no_odometry: number; dropped: number; ms: number; last_error: string };
+  counters: { sweeps: number; no_odometry: number; no_odometry_recent: number; replayed: number; dropped: number; ms: number; last_error: string };
   sweep_age: number | null;
   clock_note: string;
   map_key: string | null;

@@ -92,6 +92,7 @@ export function Localization() {
               <Rows
                 rows={[
                   ["Fit to the map", pct(loc.score)],
+                  ["Not on the map", loc.changed === null ? "—" : `${pct(loc.changed)} of the points (people, moved things)`],
                   ["Position", loc.pose ? `${fmt(loc.pose[0], 2)}, ${fmt(loc.pose[1], 2)} m` : "—"],
                   ["Heading", loc.pose ? `${fmt(deg(loc.pose[2]), 0)}°` : "—"],
                   [

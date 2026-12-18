@@ -97,18 +97,52 @@ def _bilinear(field, x, y):
     return np.where(ok, val, 0.0), np.where(ok, gx, 0.0), np.where(ok, gy, 0.0)
 
 
-def _gauss_newton(field, pts, pose, iters=10):
-    """Polish a pose: minimise sum (1 - field)^2 over the points (steps capped at one cell and 1 deg)."""
+@dataclass
+class Prior:
+    """What the leg odometry predicted, as a soft pull: moving sigma_xy (m) / sigma_th (rad) away from the prediction
+    costs `weight` in score. A scan that clearly fits elsewhere still wins; one that fits several places about as well
+    (a long corridor) stays with the odometry instead of wandering.
+    Not used by default: with biased odometry (steps a few % too long) it held back the corrections and the simulated
+    map ended 8.5 cm off instead of 3.6 cm. For the real robot's case - people in front of it - leaving out the points
+    on open floor (split_changes) was the fix, at no cost."""
+    sigma_xy: float = 0.05
+    sigma_th: float = math.radians(1.0)
+    weight: float = 0.005
+
+    def cost(self, dx, dy, dth):
+        return self.weight * ((dx / self.sigma_xy) ** 2 + (dy / self.sigma_xy) ** 2 + (dth / self.sigma_th) ** 2)
+
+
+def _objective(field, pts, pose, prior=None, center=None):
+    """Mean field value under the points, bilinear (so it sees sub-cell moves), minus the prior's cost."""
+    c, s = math.cos(pose[2]), math.sin(pose[2])
+    m, _, _ = _bilinear(field, pose[0] + c * pts[:, 0] - s * pts[:, 1], pose[1] + s * pts[:, 0] + c * pts[:, 1])
+    value = float(m.mean())
+    if prior is not None and center is not None:
+        value -= prior.cost(pose[0] - center[0], pose[1] - center[1], wrap(pose[2] - center[2]))
+    return value
+
+
+def _gauss_newton(field, pts, pose, iters=10, prior=None, center=None):
+    """Polish a pose: minimise sum (1 - field)^2 over the points (+ the prior's pull toward center), steps capped at
+    one cell and 1 deg."""
     x, y, th = pose
     px, py = pts[:, 0], pts[:, 1]
     cap = np.array([field.res, field.res, math.radians(1.0)])
+    pull = None
+    if prior is not None and center is not None:
+        pull = len(pts) * prior.weight * np.array([1 / prior.sigma_xy ** 2, 1 / prior.sigma_xy ** 2, 1 / prior.sigma_th ** 2])
     for _ in range(iters):
         c, s = math.cos(th), math.sin(th)
         m, gx, gy = _bilinear(field, x + c * px - s * py, y + s * px + c * py)
         J = np.column_stack((gx, gy, gx * (-s * px - c * py) + gy * (c * px - s * py)))
         H = J.T @ J
+        g = J.T @ (1.0 - m)
+        if pull is not None:
+            H = H + np.diag(pull)
+            g = g - pull * np.array([x - center[0], y - center[1], wrap(th - center[2])])
         try:
-            d = np.linalg.solve(H + np.eye(3) * (1e-6 * max(float(np.trace(H)), 1e-9)), J.T @ (1.0 - m))
+            d = np.linalg.solve(H + np.eye(3) * (1e-6 * max(float(np.trace(H)), 1e-9)), g)
         except np.linalg.LinAlgError:
             break
         if not np.isfinite(d).all():
@@ -120,25 +154,48 @@ def _gauss_newton(field, pts, pose, iters=10):
     return (float(x), float(y), float(th))
 
 
-def match(field, points, guess, lin=0.3, ang=math.radians(8), max_points=400):
-    """Best pose for the scan within +-lin m and +-ang rad of guess -> Match."""
+def split_changes(field, points, pose, far=0.05):
+    """Points that land, at this pose, on cells the map knows to be free and away from any wall (field < far): people
+    and things moved in since mapping. -> (the other points, how many were dropped). Needs field.free."""
+    points = np.asarray(points, dtype=float)
+    if field.free is None or not len(points):
+        return points, 0
+    c, s = math.cos(pose[2]), math.sin(pose[2])
+    u = np.floor((pose[0] + c * points[:, 0] - s * points[:, 1] - field.ox) / field.res).astype(np.int64)
+    v = np.floor((pose[1] + s * points[:, 0] + c * points[:, 1] - field.oy) / field.res).astype(np.int64)
+    h, w = field.data.shape
+    ok = (u >= 0) & (u < w) & (v >= 0) & (v < h)
+    new = np.zeros(len(points), bool)
+    new[ok] = field.free[v[ok], u[ok]] & (field.data[v[ok], u[ok]] < far)
+    return points[~new], int(new.sum())
+
+
+def match(field, points, guess, lin=0.3, ang=math.radians(8), max_points=400, prior=None):
+    """Best pose for the scan within +-lin m and +-ang rad of guess -> Match. With a Prior, guess is the odometry's
+    prediction and moving away from it costs a little."""
     pts = sample(points, max_points)
     if len(pts) < 10:
         return Match(tuple(float(v) for v in guess), 0.0, 0.0)
-    best = (float(guess[0]), float(guess[1]), float(guess[2]))
+    center = (float(guess[0]), float(guess[1]), float(guess[2]))
+    best = center
     for step, half_lin, ang_step, half_ang in ((2, lin, math.radians(2.0), ang),
                                                (1, 2 * field.res, math.radians(0.5), math.radians(2.0))):
         n = max(1, int(round(half_lin / (step * field.res))))
         k = max(0, int(round(half_ang / ang_step)))
         yaws = best[2] + np.arange(-k, k + 1) * ang_step
         sc = _grid_scores(field, pts, best[0], best[1], yaws, n, step)
+        if prior is not None:
+            offs = np.arange(-n, n + 1) * step * field.res
+            dx, dy = best[0] + offs - center[0], best[1] + offs - center[1]
+            dth = (yaws - center[2] + math.pi) % (2 * math.pi) - math.pi
+            sc = sc - prior.weight * ((dx[None, :, None] / prior.sigma_xy) ** 2 + (dy[None, None, :] / prior.sigma_xy) ** 2
+                                      + (dth[:, None, None] / prior.sigma_th) ** 2)
         a, i, j = np.unravel_index(int(np.argmax(sc)), sc.shape)
         best = (best[0] + (int(i) - n) * step * field.res, best[1] + (int(j) - n) * step * field.res, float(yaws[a]))
+    polished = _gauss_newton(field, pts, best, prior=prior, center=center)
+    if _objective(field, pts, polished, prior, center) >= _objective(field, pts, best, prior, center):
+        best = polished                                   # judged on the smooth field: sub-cell moves count
     score, inl = evaluate(field, pts, best)
-    polished = _gauss_newton(field, pts, best)
-    s2, i2 = evaluate(field, pts, polished)
-    if s2 >= score:
-        best, score, inl = polished, s2, i2
     return Match((best[0], best[1], wrap(best[2])), score, inl)
 
 

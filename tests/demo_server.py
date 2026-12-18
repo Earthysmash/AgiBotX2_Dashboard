@@ -43,7 +43,7 @@ def main():
             scan.t = t0
             for _ in range(46):                    # what ~160 leg odometry messages a second would show
                 eng.bridge.stats[rm.LEG_ODOM].add(t0, 200)
-            eng.bridge.stats[rm.LIDAR].add(t0, 830_000)
+            eng.live_sweeps.add(t0, 0)                 # the LiDAR rate the page shows
             eng.process_scan(scan)
             time.sleep(max(0.0, 1.0 / a.rate - (time.time() - t0)))
 

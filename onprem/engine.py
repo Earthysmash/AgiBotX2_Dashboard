@@ -7,13 +7,14 @@ import queue
 import shutil
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 import numpy as np
 
 from . import __version__
 from . import robot_model as rm
-from .bridge import ReadOnlyBridge
+from .bridge import ReadOnlyBridge, TopicStats
 from .geometry import to_world
 from .grid import OccupancyGrid
 from .localizer import Localizer
@@ -25,6 +26,9 @@ from .sensors import OdomHistory, ScanBuilder, cloud_xyz, stamp_of
 _BAD_CHARS = set('\\/:*?"<>|')
 _RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 VIEW_POINTS, VIEW_PATH = 1500, 1500
+REPLAY_S = 1.0        # a sweep this much later than the stream's usual delay is a replayed old one
+CLOCK_SAMPLES = 20    # messages per stream before the two boards' clocks are compared
+CLOCK_SKEW_S = 0.5    # a larger difference between them is corrected
 
 
 def clean_name(name):
@@ -61,9 +65,14 @@ class Engine:
         self.scan, self.scan_pose, self.last_sweep_at = None, None, None
         self.pending_pose, self.pending_locate, self.locate_result = None, False, None
         self.jobs = {}
-        self.counters = {"sweeps": 0, "no_odometry": 0, "dropped": 0, "ms": 0.0, "last_error": ""}
+        self.counters = {"sweeps": 0, "no_odometry": 0, "replayed": 0, "dropped": 0, "ms": 0.0, "last_error": ""}
         self.static_from_robot = False
-        self.clock = {"odom": None, "lidar": None}     # smoothed (PC receive time - robot stamp) per stream
+        self.static_found = {}                           # mounting transforms received from the robot so far
+        # (PC receive time - robot stamp) of the latest messages per stream: the smallest is the stream's own delay
+        # plus its board's clock offset; replayed old messages only add larger values
+        self.delays = {"odom": deque(maxlen=200), "lidar": deque(maxlen=200)}
+        self.no_odom_at = deque(maxlen=200)              # when sweeps had no odometry (the page warns about recent ones)
+        self.live_sweeps = TopicStats()                  # sweeps as they come live (not the replayed ones): the real rate
         self.clock_note = ""
         self._lists, self._lists_at = None, 0.0
         self._png_cache = (None, None)
@@ -75,19 +84,23 @@ class Engine:
 
     # ---- robot messages (called on the bridge's event loop: keep them light)
 
-    def _clock(self, key, now, stamp):
-        off = now - stamp
-        prev = self.clock[key]
-        self.clock[key] = off if prev is None or abs(off - prev) > 5.0 else 0.95 * prev + 0.05 * off
+    def skew(self):
+        """How far the LiDAR board's clock is ahead of the legs' board (s), once both streams have run a little."""
+        lid, odo = self.delays["lidar"], self.delays["odom"]
+        if len(lid) < CLOCK_SAMPLES or len(odo) < CLOCK_SAMPLES:
+            return None
+        return min(odo) - min(lid)
 
     def on_odom(self, msg, now):
         t = stamp_of(msg)
         pose = msg["pose"]["pose"]
         p, q = pose["position"], pose["orientation"]
-        self._clock("odom", now, t)
+        self.delays["odom"].append(now - t)
         self.odom.add(t, (p["x"], p["y"], p["z"]), (q["x"], q["y"], q["z"], q["w"]))
 
     def on_tf_static(self, msg, now):
+        """The robot's own mounting values; each of its boards sends its transforms in a message of its own, so they are
+        collected across messages (2026-12-18: the two needed came in different ones)."""
         found = {}
         for tr in msg.get("transforms", []):
             key = (tr["header"]["frame_id"], tr["child_frame_id"])
@@ -96,24 +109,33 @@ class Engine:
                 found[key] = ((t["x"], t["y"], t["z"]), (q["x"], q["y"], q["z"], q["w"]))
         if found:
             with self.lock:
-                static = dict(rm.STATIC)
-                static.update(found)
-                self.builder.set_static(static)
-                self.static_from_robot = self.static_from_robot or len(found) == len(rm.STATIC)
+                self.static_found.update(found)
+                self.builder.set_static({**rm.STATIC, **self.static_found})
+                self.static_from_robot = len(self.static_found) == len(rm.STATIC)
 
     def on_cloud(self, msg, now):
         t = stamp_of(msg)
-        self._clock("lidar", now, t)
-        pose = self.odom.pose_at(t)
-        if pose is None and self.clock["odom"] is not None and self.clock["lidar"] is not None:
-            skew = self.clock["lidar"] - self.clock["odom"]
-            if abs(skew) > 0.5:                     # the LiDAR's and the legs' boards keep different clocks
-                pose = self.odom.pose_at(t + skew)
-                self.clock_note = (f"The LiDAR's clock is {skew:+.1f} s from the leg odometry's: sweeps are matched "
-                                   "by arrival time instead.")
-        if pose is None:
-            self.counters["no_odometry"] += 1
+        delays = self.delays["lidar"]
+        delays.append(now - t)
+        if now - t > min(delays) + REPLAY_S:
+            # the LiDAR topic keeps a history: on (re)subscribing the bridge first replays older sweeps
+            self.counters["replayed"] += 1
             return
+        skew = self.skew()
+        if skew is not None and abs(skew) > CLOCK_SKEW_S:   # the two boards keep different clocks: line them up
+            t -= skew
+            self.clock_note = (f"The LiDAR's clock is {skew:+.1f} s from the leg odometry's: sweeps are paired with "
+                               "the odometry by arrival time.")
+        pose = self.odom.pose_at(t)
+        if pose is None:
+            oldest = self.odom.oldest()
+            if oldest is None or t < oldest:        # from before the odometry started coming in (the replay)
+                self.counters["replayed"] += 1
+            else:
+                self.counters["no_odometry"] += 1
+                self.no_odom_at.append(now)
+            return
+        self.live_sweeps.add(now, 0)
         item = (t, cloud_xyz(msg), pose)
         try:
             self._q.put_nowait(item)
@@ -338,12 +360,13 @@ class Engine:
             st = {
                 "version": __version__,
                 "bridge": {"url": b.url, "status": b.status, "detail": b.detail, "topics": b.topics_seen,
-                           "lidar_topic": self.lidar_topic, "lidar_hz": b.rate(self.lidar_topic),
-                           "odom_hz": b.rate(rm.LEG_ODOM), "errors": dict(b.errors)},
+                           "lidar_topic": self.lidar_topic, "lidar_hz": round(self.live_sweeps.rate(), 2),
+                           "odom_hz": b.rate(rm.LEG_ODOM), "errors": dict(b.errors), "connects": b.connects,
+                           "last_drop": b.last_drop},
                 "frames": "read from the robot" if self.static_from_robot else "built-in values",
                 "sensor_h": self.builder.sensor_h,
                 "mode": self.mode, "name": self.run_name,
-                "counters": dict(self.counters),
+                "counters": dict(self.counters, no_odometry_recent=sum(1 for t in self.no_odom_at if now - t < 10.0)),
                 "sweep_age": round(now - self.last_sweep_at, 1) if self.last_sweep_at else None,
                 "clock_note": self.clock_note,
                 "map_key": self.map_key(),
@@ -351,11 +374,12 @@ class Engine:
             }
             if self.mapper is not None:
                 m = self.mapper
-                st["mapping"] = dict(m.summary(), name=self.run_name, score=m.score, inliers=m.inliers,
+                st["mapping"] = dict(m.summary(), name=self.run_name, score=m.score, inliers=m.inliers, changed=m.changed,
                                      recorded=self.writer.sweeps if self.writer else 0)
             if self.localizer is not None:
                 lc = self.localizer
                 st["localizing"] = {"map": lc.name, "status": lc.status, "score": lc.score, "inliers": lc.inliers,
+                                    "changed": lc.changed,
                                     "pose": lc.pose, "placing": self.pending_pose is not None,
                                     "locate": self.locate_result}
         st.update(self.lists())

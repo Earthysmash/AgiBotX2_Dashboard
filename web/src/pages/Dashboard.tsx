@@ -60,8 +60,8 @@ export function Dashboard() {
         <Metric icon={<Radar className="h-6 w-6" />} label="LiDAR" value={b.lidar_hz > 0 ? `${fmt(b.lidar_hz)}/s` : "—"}
           badge={full ? "Full rate" : "Down-sampled"} tone={b.lidar_hz > 0 ? "success" : "light"} />
         <Metric icon={<Footprints className="h-6 w-6" />} label="Leg odometry" value={b.odom_hz > 0 ? `${fmt(b.odom_hz, 0)}/s` : "—"}
-          badge={state.counters.no_odometry ? `${state.counters.no_odometry} unmatched` : b.odom_hz > 0 ? "In step" : "—"}
-          tone={state.counters.no_odometry ? "warning" : b.odom_hz > 0 ? "success" : "light"} />
+          badge={state.counters.no_odometry_recent ? `${state.counters.no_odometry_recent} sweeps unpaired` : b.odom_hz > 0 ? "In step" : "—"}
+          tone={state.counters.no_odometry_recent ? "warning" : b.odom_hz > 0 ? "success" : "light"} />
         <Metric icon={<MapIcon className="h-6 w-6" />} label={state.mode === "localizing" && loc ? `Map ${loc.map}` : "Mode"}
           value={state.mode === "localizing" && loc ? loc.status[0].toUpperCase() + loc.status.slice(1) : MODE[state.mode]}
           badge={state.mode === "mapping" ? state.name : `${state.maps.length} map${state.maps.length === 1 ? "" : "s"} saved`}
@@ -88,9 +88,10 @@ export function Dashboard() {
                 { ok: state.sensor_h !== null, text: state.sensor_h !== null ? `Floor found: LiDAR ${fmt(state.sensor_h, 2)} m above it` : "Floor not seen yet" },
               ]}
             />
-            {(state.clock_note || state.counters.last_error || Object.keys(b.errors).length > 0) && (
+            {(state.clock_note || state.counters.no_odometry_recent > 0 || state.counters.last_error || Object.keys(b.errors).length > 0) && (
               <div className="mt-4 space-y-2 text-theme-xs text-warning-700 dark:text-orange-400">
                 {state.clock_note && <p>{state.clock_note}</p>}
+                {state.counters.no_odometry_recent > 0 && <p>{state.counters.no_odometry_recent} sweeps in the last 10 s had no leg odometry for their time.</p>}
                 {state.counters.last_error && <p>Last problem: {state.counters.last_error}</p>}
                 {Object.entries(b.errors).map(([t, e]) => (
                   <p key={t} className="break-all">{t}: {e}</p>
@@ -107,6 +108,7 @@ export function Dashboard() {
                 ["Time per sweep", state.counters.ms ? `${fmt(state.counters.ms, 0)} ms` : "—"],
                 ["Sweeps handled", String(state.counters.sweeps)],
                 ["Skipped (busy)", String(state.counters.dropped)],
+                ["Reconnects", b.connects > 1 ? `${b.connects - 1} (last: ${b.last_drop})` : "none"],
                 ["Version", state.version],
               ]}
             />

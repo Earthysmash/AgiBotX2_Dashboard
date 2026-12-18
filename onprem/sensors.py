@@ -89,6 +89,9 @@ class OdomHistory:
     def newest(self):
         return self.t[-1] if self.t else None
 
+    def oldest(self):
+        return self.t[0] if self.t else None
+
     def pose_at(self, t, max_ahead=0.3):
         """(position, quaternion) at robot time t; None if t is before the history or more than max_ahead s after it."""
         if not self.t or t < self.t[0]:
