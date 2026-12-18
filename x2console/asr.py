@@ -1,8 +1,9 @@
-"""Speech to text on this PC (Thai and English), for the Assistant page's listening tests.
+"""Speech to text on this PC (Thai and English), for the voice commands and the Assistant page's tests.
 
-Needs faster-whisper (requirements.txt). Two models, loaded on first use - on the NVIDIA GPU (float16) when CUDA's
-libraries are there (requirements-gpu.txt, see the README: ~0.1 s a sentence on the RTX 5090 Laptop, 2026-12-16), else on the CPU (int8, ~3 s). X2_ASR_DEVICE=cpu forces
-the CPU:
+Needs faster-whisper (requirements.txt). Two models, loaded on first use - on an NVIDIA GPU (float16) when CUDA's
+libraries are there (requirements-gpu.txt: ~0.1 s a sentence on a laptop RTX GPU) and a test sentence runs on it, else
+on the CPU (int8, ~3 s). X2_ASR_DEVICE=cpu forces the CPU. A model that failed to load (no internet for the first
+download, a broken folder) is tried again only after RETRY_S, not on every utterance:
   OpenAI Whisper large-v3-turbo (about 1.6 GB, downloaded once into data/asr): says which language was spoken, and
     turns English into text;
   Typhoon Whisper Turbo (SCB 10X, MIT; data/asr/faster-whisper-typhoon-turbo, converted for faster-whisper - see the
@@ -18,6 +19,7 @@ from pathlib import Path
 
 MODEL_NAME = "large-v3-turbo"           # OpenAI Whisper: picks the language, and English
 THAI_MODEL = "typhoon-turbo"            # SCB 10X Typhoon Whisper Turbo: Thai
+RETRY_S = 120.0                         # a model that failed to load is tried again after this
 
 
 LANGUAGES = ("th", "en")        # what visitors speak
@@ -89,6 +91,8 @@ class Asr:
         self.error = ""
         self.last_language, self.last_model = "th", MODEL_NAME
         self.device, self.gpu_error = "CPU", ""
+        self.thai_error = ""
+        self._failed = {}               # model name -> (when, message) of its last failed load
 
     def model_dir(self):
         return self.folder / f"faster-whisper-{MODEL_NAME}"
@@ -105,12 +109,20 @@ class Asr:
     def info(self):
         return {"installed": installed(), "model": MODEL_NAME, "downloaded": self.downloaded(),
                 "loaded": self.model is not None, "state": self.state, "error": self.error, "device": self.device,
-                "gpu_error": self.gpu_error,
-                "thai_model": THAI_MODEL if self.thai_ready() else "", "thai_loaded": self.thai is not None}
+                "gpu_error": self.gpu_error, "thai_error": self.thai_error,
+                "thai_model": THAI_MODEL if self.thai_ready() and not self.thai_error else "",
+                "thai_loaded": self.thai is not None}
+
+    def _recently_failed(self, name):
+        """Raise without trying again while a failed load of `name` is less than RETRY_S old."""
+        when, msg = self._failed.get(name, (0.0, ""))
+        if time.time() - when < RETRY_S:
+            raise RuntimeError(f"{msg} (tried {time.time() - when:.0f} s ago; trying again within {RETRY_S / 60:.0f} min)")
 
     def _load(self):
         with self.lock:
             if self.model is None:
+                self._recently_failed(MODEL_NAME)
                 try:
                     from faster_whisper import WhisperModel
                     from faster_whisper.utils import download_model
@@ -120,35 +132,52 @@ class Asr:
                     self.state = "loading"
                     self.model = self._open(WhisperModel, self.model_dir())
                     self.state, self.error = "ready", ""
+                    self._failed.pop(MODEL_NAME, None)
                 except Exception as exc:  # noqa: BLE001 - shown on the Assistant page
                     self.state, self.error = "error", f"{exc.__class__.__name__}: {exc}"
+                    self._failed[MODEL_NAME] = (time.time(), self.error)
                     raise
         return self.model
 
     def _load_thai(self):
         with self.lock:
             if self.thai is None:
-                from faster_whisper import WhisperModel
-                self.thai = self._open(WhisperModel, self.thai_dir())
+                self._recently_failed(THAI_MODEL)
+                try:
+                    from faster_whisper import WhisperModel
+                    self.thai = self._open(WhisperModel, self.thai_dir())
+                    self.thai_error = ""
+                    self._failed.pop(THAI_MODEL, None)
+                except Exception as exc:  # noqa: BLE001 - OpenAI's model does Thai meanwhile
+                    self.thai_error = f"{exc.__class__.__name__}: {exc}"
+                    self._failed[THAI_MODEL] = (time.time(), f"Thai model: {self.thai_error}")
+                    raise
         return self.thai
 
     def _open(self, WhisperModel, path):
-        """The model on the GPU when there is one, else on the CPU."""
+        """The model on the GPU when there is one and a test sentence runs on it (a GPU without CUDA's libraries can
+        load a model and still fail on the first sentence), else on the CPU."""
+        gpu_error = ""
         if cuda_ready():
             try:
+                import numpy as np
                 m = WhisperModel(str(path), device="cuda", compute_type="float16")
-                self.device = "GPU"
+                list(m.transcribe(np.zeros(16000, np.float32), language="th", beam_size=1, vad_filter=False,
+                                  without_timestamps=True)[0])
+                self.device, self.gpu_error = "GPU", ""
                 return m
             except Exception as exc:  # noqa: BLE001 - shown on the Assistant page; the CPU still works
-                self.gpu_error = f"{exc.__class__.__name__}: {exc}"
-        self.device = "CPU"
-        return WhisperModel(str(path), device="cpu", compute_type="int8", cpu_threads=max(4, (os.cpu_count() or 8) // 2))
+                gpu_error = f"{exc.__class__.__name__}: {exc}"
+        m = WhisperModel(str(path), device="cpu", compute_type="int8", cpu_threads=max(4, (os.cpu_count() or 8) // 2))
+        self.device, self.gpu_error = "CPU", gpu_error      # (a model the CPU can't load either is no GPU problem)
+        return m
 
-    def speech_seconds(self, audio):
-        """How much of the sound is speech (faster-whisper's Silero VAD, a few ms) - None when it can't tell."""
+    def speech_seconds(self, audio, threshold=0.5):
+        """How much of the sound is speech (faster-whisper's Silero VAD, a few ms) - None when it can't tell.
+        threshold: lower finds softer, shorter speech (a quick "ใช่" while the robot waits for an answer)."""
         try:
             from faster_whisper.vad import VadOptions, get_speech_timestamps
-            return sum(t["end"] - t["start"] for t in get_speech_timestamps(audio, VadOptions())) / 16000
+            return sum(t["end"] - t["start"] for t in get_speech_timestamps(audio, VadOptions(threshold=threshold))) / 16000
         except Exception:  # noqa: BLE001 - unknown: transcribe anyway
             return None
 

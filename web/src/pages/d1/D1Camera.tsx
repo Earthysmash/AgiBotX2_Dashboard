@@ -18,10 +18,18 @@ export function D1Camera({ url, stale }: { url: string; stale?: boolean }) {
 
   useEffect(() => {
     let gone = false;
+    // one request at a time: a stopped D1 server (or console) takes seconds to fail, and requests piling up would hold
+    // the browser's few connections to the console (STOP D1 goes through them too)
+    let waiting = false;
     const id = setInterval(() => {
+      if (waiting) return;
+      waiting = true;
       getJSON<Overlay>("/api/d1/x/api/overlay")
         .then((d) => !gone && setOv(d))
-        .catch(() => !gone && setOv(null));
+        .catch(() => !gone && setOv(null))
+        .finally(() => {
+          waiting = false;
+        });
     }, 150);
     return () => {
       gone = true;

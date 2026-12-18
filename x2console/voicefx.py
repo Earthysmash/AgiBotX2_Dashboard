@@ -259,15 +259,3 @@ def highs(x, sr=SR):
     f = np.fft.rfftfreq(n, 1 / sr)
     tot = float(p[f >= 80].sum())
     return round(100 * float(p[(f >= 1000) & (f < 4000)].sum()) / tot, 1) if tot > 0 else None
-
-
-def band_share(x, sr=SR):
-    """How the energy splits by band (diagnostics)."""
-    x = np.asarray(x, dtype=np.float32)
-    if len(x) < 64:
-        return {}
-    f = np.fft.rfftfreq(len(x), 1 / sr)
-    p = np.abs(np.fft.rfft(x * np.hanning(len(x)))) ** 2
-    tot = p[f >= 80].sum() + 1e-12
-    return {name: round(float(p[(f >= lo) & (f < hi)].sum() / tot), 3) for name, (lo, hi) in
-            (("80-300", (80, 300)), ("300-1k", (300, 1000)), ("1-2k", (1000, 2000)), ("2-4k", (2000, 4000)), ("4-8k", (4000, 8000)))}

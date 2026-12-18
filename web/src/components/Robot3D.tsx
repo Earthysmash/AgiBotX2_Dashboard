@@ -1,5 +1,6 @@
-// The X2 in 3D from its URDF and meshes (this PC's copy in data/robot_model, served by the console), posed with the
-// live joint angles. A marker sits on every moving joint, coloured by motor temperature; hover one for its values.
+// The X2 in 3D from its URDF and meshes (the robot_model folder shipped with the console, or a copy in data/robot_model,
+// served by the console), posed with the live joint angles. A marker sits on every moving joint, coloured by motor
+// temperature; hover one for its values.
 // Drag = rotate, wheel = zoom, right-drag = pan. Loaded on demand (three.js is a separate bundle).
 import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";

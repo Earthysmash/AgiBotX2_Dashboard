@@ -1,22 +1,19 @@
-# Robot inspection tools (read-only)
+# Robot inspection (read-only)
 
-Scripts used to learn how the AgiBot X2 Ultra works (firmware v1.0.0.31) without changing anything on it.
-Every script only lists, reads or subscribes — nothing is written, started, stopped or published on the robot.
+What is left here is what the console's error messages point to: the X2's map-service **license error**, read in
+full so it can be sent to AgiBot after-sales (see `x2console/errors.py`). The scripts only read logs, process lists and
+file names - nothing is written, started, stopped or published on the robot, and no service is called.
 
-| Script | What it reads |
+| File | What it does |
 |---|---|
-| `x2-inspect.ps1 -Target agi@10.0.1.41 -Stage N` | Runs `inspectN.sh` (and `probeN.py` if present) over SSH; **you type the robot password**. Output → `output\` (git-ignored) |
-| `inspect.sh` / `probe.py` | ROS 2 topics, services, nodes; a few topics subscribed for a moment |
-| `inspect2.sh` / `probe2.py` | Full graph listing (needs the vendor DDS discovery environment) + publisher QoS |
-| `inspect3.sh` | Network interfaces and listening ports per board |
-| `inspect4.sh` / `probe4.py` | Navigation processes, planner/controller config files, ROS parameters (list/get only) |
-| `inspect5.sh`, `inspect6.sh` | Which navigation config and behaviour tree the X2 loads (`vectorflux`) |
-| `inspect7.sh` | Uptime, ports, map/SLAM processes, recent nav log errors |
-| `inspect9.sh` | Run on soc1: uptime, ports, map/SLAM/perception processes, the system mode (`/aima/sm/system_state`) and module states (`/aima/sm/monitor_info`), one message each, plus recent nav log errors |
-| `inspect10.sh` | Run on soc1: the map manager's license error in full, which boots it happened in, license lines of other modules, license file names/dates (contents not read), software version files |
-| `inspect8.sh` / `probe8.py` | Protobuf definitions compiled into the robot software (relocalize-with-pose, current pose, navigation) — **not run yet** |
-| `getter-probe.ps1` | Which HTTP port serves each AimDK *getter* (Get… calls only) |
-| `mqtt_probe.py` | Subscribes to the robot's MQTT (`/channel/#`) and saves samples |
-| `pb_dump.py` | Offline: dump the protobuf structure of saved MQTT samples |
+| `x2-inspect.ps1` | Runs `inspect<Stage>.sh` on the robot over SSH (**you type the robot password**) and saves what it prints in `output\` (git-ignored) |
+| `inspect9.sh` | soc1 (10.0.1.41): why the map / localization services answer 404 - uptime, ports, processes, one message of the system-mode and module-state topics, recent log lines |
+| `inspect10.sh` | soc1: the map manager's license error in full, since which boot it happens, license lines of other modules, license file names and dates (contents not read), software version files |
 
-The outputs contain the robot's internal addresses, process list and serial number, so they stay on this PC.
+Run from the project folder. PowerShell blocks `.ps1` files by default, so allow this one run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\robot-inspect\x2-inspect.ps1 -Target agi@10.0.1.41 -Stage 10
+```
+
+The output contains the robot's internal addresses, process list and serial number, so it stays on this PC.

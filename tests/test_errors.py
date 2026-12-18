@@ -101,5 +101,30 @@ check("a map service that is down has a short status label", explain(
 check("other 404s have no short label", "short" not in explain(
     "ActionGetState: HTTP 404 from 10.0.1.41:53176 The resource '/rpc/aimdk.protocol.PncService/ActionGetState' was not found."))
 
+# no machine-specific paths, true claims, hints that work on any PC
+SRC = (ROOT / "x2console" / "errors.py").read_text(encoding="utf-8")
+check("no machine-specific paths in the explanations", "C:\\\\X2" not in SRC and "C:\\X2" not in SRC)
+imp = explain("Can't import: The PNG is 120x80 px but the JSON says 100x80")
+check("map import hint names the console's data\\maps folder", "data\\maps" in imp["hint"] and "C:" not in imp["hint"], imp["hint"])
+na = explain("/aimdk_5Fmsgs/srv/SetMcJointMove is not allowed by this console")
+check("'not allowed': the optional greeting bow / wave is named, joint and kinematics commands never",
+      "bow" in na["reason"] and "never joint or kinematics" in na["reason"] and "motion commands" not in na["reason"], na["reason"])
+nr = explain("Not ready: Live robot state offline (MQTT)")
+check("the live-state hint doesn't hard-code the LAN address", "10.0.1.40" not in nr["hint"] and "MQTT" in nr["hint"], nr["hint"])
+check("the license hint runs x2-inspect.ps1 through PowerShell with -ExecutionPolicy Bypass",
+      "powershell -ExecutionPolicy Bypass -File tools\\robot-inspect\\x2-inspect.ps1" in explain(LIC)["hint"], explain(LIC)["hint"])
+check("read-only says STOP still works", "STOP still works" in explain("Read-only mode is on (Settings) - command not sent")["reason"])
+d1py = explain("The D1 Python (C:\\Python312\\python.exe) is missing packages: No module named 'flask'.")
+check("the D1 install hint points at the D1's own Python, not the console's .venv",
+      "d1\\requirements.txt" in d1py["hint"] and "not use the console's .venv" in d1py["hint"], d1py["hint"])
+for where, msg in (("10.0.1.40:1883", "MQTT 10.0.1.40:1883: ConnectionError: the robot's MQTT broker stopped in the middle "
+                                      "of a message - reconnecting"),
+                   ("192.168.88.88:1883", "MQTT 192.168.88.88:1883: ConnectionError: nothing from the robot's MQTT broker "
+                                          "for 45 s - reconnecting")):
+    e = explain(msg)
+    check(f"a live-state connection dropped and reopened is explained ({where})",
+          "went quiet or broke" in e["reason"] and where in e["reason"]
+          and ("hotspot" in e["hint"] if where.startswith("192.168.88.") else "LAN cable" in e["hint"]), e["reason"] + " | " + e["hint"])
+
 print(f"\n{sum(RESULTS)}/{len(RESULTS)} passed")
 sys.exit(0 if all(RESULTS) else 1)

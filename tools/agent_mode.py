@@ -1,8 +1,9 @@
 """The robot assistant's run mode (AgiBot's agent), read or set through the camera bridge.
 
-  python tools\\agent_mode.py                 read the settings: language, run mode, ... (changes nothing)
-  python tools\\agent_mode.py only_voice      set the run mode, then read it back
-  python tools\\agent_mode.py normal          back to the assistant answering
+Run from the project folder, with the console's Python:
+  .venv\\Scripts\\python.exe tools\\agent_mode.py                 read the settings: language, run mode, ... (changes nothing)
+  .venv\\Scripts\\python.exe tools\\agent_mode.py only_voice      set the run mode, then read it back
+  .venv\\Scripts\\python.exe tools\\agent_mode.py normal          back to the assistant answering
 
 Run modes (aimdk_msgs/AgentPropertyIdType, the robot's own comment): normal - the voice assistant and its speech
 recognition; only_voice - only the noise-cleaned sound is provided (the assistant doesn't answer); no_voice - the agent

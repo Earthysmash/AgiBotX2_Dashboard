@@ -1,14 +1,18 @@
 """Offline tests for the console core (no robot needed). Run: .venv\\Scripts\\python.exe tests\\test_core.py"""
 import io
+import json
 import math
+import socket
 import struct
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from x2console import aimdk, cdr, live, mapview, rooms  # noqa: E402
+from x2console import aimdk, cdr, config, live, mapview, rooms  # noqa: E402
 
 RESULTS = []
 
@@ -129,11 +133,8 @@ if samples:
         check("realtime robot pose", rt["robot"] is not None and len(rt["path"]) > 1, f"robot {rt['robot']} path {len(rt['path'])}")
         img = mapview.recolor(rt["png"])
         colors = {c for _, c in img.getcolors(10)} if img.getcolors(10) else set()
-        check("recolor uses the 3-colour palette", colors <= {mapview.UNKNOWN, mapview.FREE, mapview.WALL}, str(colors))
-        svg = mapview.overlay({"w": rt["w"], "h": rt["h"], "res": rt["res"], "ox": rt["ox"], "oy": rt["oy"]},
-                              robot=rt["robot"], path=rt["path"], points=rt["points"],
-                              rooms=[{"name": "Lobby <1>", "x": 1, "y": 2, "yaw": 0}])
-        check("overlay svg escapes names", "Lobby &lt;1>" in svg and svg.count("<circle") >= 3)
+        light = {(0, 0, 0, 0)} | {c + (255,) for c in mapview.PALETTES["light"]}
+        check("the live map is recoloured in the UI's light palette", colors <= light, str(colors))
 else:
     print("SKIP mqtt samples (inspect/ captures not found)")
 
@@ -173,6 +174,82 @@ try:
     api.start_mapping(confirmed=True); check("read-only blocks control", False)
 except aimdk.RpcError as exc:
     check("read-only blocks control", "Read-only" in str(exc))
+check("GetTopoMsgs is no longer allow-listed (never used)", ("LocalizationService", "GetTopoMsgs") not in aimdk.READ)
+
+
+# read-only: every command that changes the robot stays blocked, except the ones that stop something (no network:
+# the HTTP opener is replaced; it answers like the robot accepting the call)
+class _Resp(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+class _Opener:
+    def __init__(self):
+        self.sent = []
+
+    def open(self, req, timeout=None):
+        self.sent.append(req.full_url.rsplit("/", 1)[-1])
+        return _Resp(json.dumps({"header": {"code": 0}, "state": "CommonState_SUCCESS"}).encode())
+
+
+real_opener, aimdk.NO_PROXY = aimdk.NO_PROXY, _Opener()
+try:
+    rolog = aimdk.ActivityLog()
+    roapi = aimdk.AimDK(dict(cfg, read_only=True), rolog)
+    stopped = {}
+    for name, fn in (("ActionCancel", lambda: roapi.navigation_action("ActionCancel", 7, confirmed=True)),
+                     ("ActionPause", lambda: roapi.navigation_action("ActionPause", 7, confirmed=True)),
+                     ("StopGlobalRelocalization", lambda: roapi.stop_relocalization("42", confirmed=True))):
+        try:
+            fn()
+            stopped[name] = "sent"
+        except aimdk.RpcError as exc:
+            stopped[name] = str(exc)
+    check("read-only lets STOP through: ActionCancel, ActionPause, StopGlobalRelocalization are sent",
+          set(stopped.values()) == {"sent"} and aimdk.NO_PROXY.sent == list(stopped), f"{stopped} {aimdk.NO_PROXY.sent}")
+    check("...and they are logged as commands", sum("COMMAND" in line for line in rolog.lines()) == 3
+          and sum(" OK " in line for line in rolog.lines()) == 3, str(rolog.lines()))
+    blocked = {}
+    for name, fn in (("StartMapping", lambda: roapi.start_mapping(confirmed=True)),
+                     ("StopMapping (save)", lambda: roapi.save_mapping("lobby", confirmed=True)),
+                     ("SetCurrentWorkingMap", lambda: roapi.set_working_map("42", confirmed=True)),
+                     ("StartGlobalRelocalization", lambda: roapi.start_relocalization("42", confirmed=True)),
+                     ("PlanningNaviToPose2D", lambda: roapi.navigate_to("42", 1.0, 2.0, 0.0, confirmed=True)),
+                     ("ActionResume", lambda: roapi.navigation_action("ActionResume", 7, confirmed=True))):
+        try:
+            fn()
+            blocked[name] = "SENT"
+        except aimdk.RpcError as exc:
+            blocked[name] = str(exc)
+    check("read-only still blocks every other command (mapping, working map, relocalize, goals, resume)",
+          all("Read-only" in v for v in blocked.values()) and len(aimdk.NO_PROXY.sent) == 3, f"{blocked} {aimdk.NO_PROXY.sent}")
+    try:
+        roapi.navigation_action("ActionCancel", 7)
+        check("a stop without confirmed=True is still refused", False)
+    except aimdk.RpcError as exc:
+        check("a stop without confirmed=True is still refused", "confirmation" in str(exc) and len(aimdk.NO_PROXY.sent) == 3,
+              str(exc))
+finally:
+    aimdk.NO_PROXY = real_opener
+
+# the activity log file is rotated once it passes its size limit (one older file kept)
+with tempfile.TemporaryDirectory() as tmp:
+    lp = Path(tmp) / "activity.log"
+    alog = aimdk.ActivityLog(lp, max_bytes=2000)
+    for i in range(60):                                     # about 80 bytes a line: rotates twice
+        alog.add("INFO", f"line {i:03d} " + "x" * 40)
+    old = lp.with_name("activity.log.1")
+    cur_text, old_text = lp.read_text(encoding="utf-8"), old.read_text(encoding="utf-8") if old.exists() else ""
+    check("activity.log is renamed to activity.log.1 past its size limit, replacing the older one",
+          "line 059" in cur_text and "line 049" in old_text and "line 000" not in cur_text + old_text
+          and lp.stat().st_size < 2000 and not lp.with_name("activity.log.2").exists(),
+          f"{lp.stat().st_size} B now, {len(old_text)} B in .1")
+    check("...the page still shows the recent lines; the default limit is about 5 MB",
+          len(alog.lines()) == 60 and aimdk.ActivityLog().max_bytes == aimdk.LOG_MAX_BYTES == 5_000_000)
 
 # the MQTT client follows Settings (LAN cable <-> robot Wi-Fi) without a restart
 addr = {"mqtt": "10.0.1.40:1883"}
@@ -181,6 +258,109 @@ check("MQTT client reads the LAN address", lc._hostport() == ("10.0.1.40", 1883)
 addr["mqtt"] = "192.168.88.88:1883"
 check("MQTT client follows a changed address", lc._hostport() == ("192.168.88.88", 1883))
 check("a fixed address still works", live.LiveClient(live.LiveState(), "10.0.1.40:1883")._hostport() == ("10.0.1.40", 1883))
+
+
+# ---------------------------------------------------- the MQTT connection: idle vs broken, and the silence rule
+# (no network: socket.create_connection hands out scripted broker connections)
+class FakeBroker:
+    """A broker connection playing a script: bytes are received, a float is a wait of that long ending in a read
+    timeout; after the script, every read times out (an idle line)."""
+
+    def __init__(self, script):
+        self.script, self.sent, self.timeouts, self.closed = list(script), [], [], False
+
+    def settimeout(self, t):
+        self.timeouts.append(t)
+
+    def sendall(self, b):
+        self.sent.append(bytes(b))
+
+    def close(self):
+        self.closed = True
+
+    def recv(self, n):
+        if not self.script:
+            time.sleep(0.02)
+            raise socket.timeout()
+        item = self.script[0]
+        if isinstance(item, float):
+            self.script.pop(0)
+            time.sleep(item)
+            raise socket.timeout()
+        out, rest = item[:n], item[n:]
+        if rest:
+            self.script[0] = rest
+        else:
+            self.script.pop(0)
+        return out
+
+
+def publish(topic, payload):
+    body = struct.pack("!H", len(topic)) + topic.encode() + payload
+    return bytes([0x30]) + live._enc_len(len(body)) + body
+
+
+CONNACK, PINGRESP = bytes([0x20, 2, 0, 0]), bytes([0xD0, 0])
+MODE = publish("/channel/robot_state/x", bytes([4]) + b"json" + bytes([0]) + json.dumps(
+    {"data": {"action_info": {"action_desc": "STAND_DEFAULT"}, "input_source": {"name": "rc"}}}).encode())
+real_connect, saved_times = socket.create_connection, (live.SILENT_S, live.PING_S)
+brokers = []
+
+
+def broker_session(script, silent=0.3, ping=20.0):
+    """One LiveClient session on a scripted connection -> (client, broker, error text or None, seconds)."""
+    live.SILENT_S, live.PING_S = silent, ping
+    b = FakeBroker(script)
+    socket.create_connection = lambda *a, **k: b
+    c = live.LiveClient(live.LiveState(), "10.0.1.40:1883")
+    t0, err = time.time(), None
+    try:
+        c._session()
+    except ConnectionError as exc:
+        err = str(exc)
+    return c, b, err, time.time() - t0
+
+
+try:
+    c, b, err, secs = broker_session([CONNACK, 0.0, 0.0, MODE])
+    check("MQTT: read timeouts before a packet's first byte are just idle; the packet after them is applied",
+          c.state.snapshot()["mode"] == "STAND_DEFAULT" and b.closed, str(c.state.snapshot()["mode"]))
+    check("MQTT: nothing at all for SILENT_S (45 s; 0.3 s here) drops the connection to reconnect",
+          err and "nothing from the robot's MQTT broker" in err and 0.3 <= secs < 2.0 and live.SILENT_S == 0.3
+          and saved_times[0] == 45.0, f"{err} after {secs:.2f} s")
+    c, b, err, secs = broker_session([CONNACK, 0.2, PINGRESP, 0.2, PINGRESP, 0.2, PINGRESP], silent=0.3, ping=0.1)
+    check("MQTT: the keep-alive ping is sent and its answer counts as traffic (no drop while the broker answers)",
+          bytes([0xC0, 0]) in b.sent and err and "nothing from" in err and secs >= 0.85, f"{err} after {secs:.2f} s")
+    c, b, err, secs = broker_session([CONNACK, MODE[:5], 0.0, MODE[5:]], silent=30.0)
+    check("MQTT: a read timeout in the middle of a packet is a broken connection: reconnect, don't read on out of step",
+          err and "middle of a message" in err and live.PACKET_S in b.timeouts and c.state.snapshot()["mode"] == ""
+          and saved_times[1] == 20.0 and live.PACKET_S == 10.0, f"{err} {b.timeouts}")
+    c, b, err, secs = broker_session([CONNACK, bytes([0x30, 0xFF, 0xFF, 0xFF, 0x7F])], silent=30.0)
+    check("MQTT: an absurd packet length (> 16 MB) is refused and the connection reopened",
+          err and "byte packet" in err and live.MAX_PACKET == 16 * 1024 * 1024, str(err))
+    c, b, err, secs = broker_session([CONNACK, bytes([0x30, 0xFF, 0xFF, 0xFF, 0xFF, 0x01])], silent=30.0)
+    check("MQTT: a length MQTT can't have (5 bytes) is refused too", err and "malformed" in err, str(err))
+
+    # the client thread: a connection broken mid-packet goes offline, reconnects (2 s later), and is online again
+    live.SILENT_S, live.PING_S = 30.0, 20.0
+    scripts = iter([[CONNACK, MODE[:7], 0.0], [CONNACK, MODE]])
+    socket.create_connection = lambda *a, **k: brokers.append(FakeBroker(next(scripts))) or brokers[-1]
+    lc = live.LiveClient(live.LiveState(), "10.0.1.40:1883")
+    threading.Thread(target=lc._run, daemon=True).start()
+    seen, t_end = [], time.time() + 6
+    while time.time() < t_end and lc.state.snapshot()["mode"] != "STAND_DEFAULT":
+        s = lc.state.snapshot()
+        if s["status"] == "offline" and not seen:
+            seen.append(s["error"])
+        time.sleep(0.02)
+    lc.stop_flag.set()
+    time.sleep(1.2)
+    check("MQTT client: a broken connection goes offline with the reason, then reconnects and is online again",
+          seen and "middle of a message" in seen[0] and len(brokers) == 2 and lc.state.snapshot()["status"] == "online"
+          and lc.state.snapshot()["mode"] == "STAND_DEFAULT" and all(x.closed for x in brokers), f"{seen} {len(brokers)}")
+finally:
+    socket.create_connection = real_connect
+    live.SILENT_S, live.PING_S = saved_times
 
 # ---------------------------------------------------- the robot's pose and localization heartbeat over MQTT (real samples
 # captured 2026-12-14 while the robot stood at (-0.21, 0.40) facing 60 deg, per its navigation log)
@@ -196,7 +376,8 @@ for topic, payload in (("/channel/%2Floc_tele%2Fcurrent_pose/pb%3Aaimdk.protocol
 rp = ls.snapshot()["robot_pose"]
 check("robot pose decoded from /loc_tele/current_pose", rp and abs(rp["x"] + 0.175) < 0.01 and abs(rp["y"] - 0.415) < 0.01
       and abs(math.degrees(rp["yaw"]) - 59.9) < 0.5, str(rp))
-check("localization heartbeat decoded (2 while localized)", ls.snapshot()["loc_state"] == 2, str(ls.snapshot()["loc_state"]))
+check("the localization heartbeat is only counted as a channel (nothing reads its value)",
+      "/heartbeat/loc_state" in ls.snapshot()["channels"] and "loc_state" not in ls.snapshot(), str(sorted(ls.snapshot())))
 check("a pose message without a usable orientation is ignored", live.parse_current_pose({"2": {"1": {"1": 1.0}}}) is None)
 
 # ---------------------------------------------------- CDR encoder (service requests) mirrors the decoder
@@ -261,14 +442,80 @@ u, v = mapview.m_to_px(0.5, -0.25, fmeta)
 cu, cv = mapview.m_to_px(0.5, -0.25, cm)
 check("the cropped view keeps every point's metres (pixels shift by the crop corner)",
       (cu, cv) == (u - 25, v - 15) and cm["w"] == 31 and cm["h"] == 31 and cm["crop"] == [25, 15, 56, 46], f"{(u, v)} {(cu, cv)} {cm}")
+rimg = Image.new("L", (3, 1))
+rimg.putdata([255, 229, 165])                                  # unexplored, free, wall (the robot's map greys)
+rbuf = io.BytesIO()
+rimg.save(rbuf, format="PNG")
+light_px = list(mapview.recolor(rbuf.getvalue()).getdata())
+check("map recoloured for the light theme: unexplored transparent, free white, walls blue",
+      light_px == [(0, 0, 0, 0), (255, 255, 255, 255), (70, 95, 255, 255)], str(light_px))
+check("...the dark theme has its own colours, and an unknown theme falls back to light",
+      list(mapview.recolor(rbuf.getvalue(), "dark").getdata())[1:] == [(29, 41, 57, 255), (117, 146, 255, 255)]
+      and list(mapview.recolor(rbuf.getvalue(), "classic").getdata()) == light_px and not hasattr(mapview, "overlay"))
+
+# ---------------------------------------------------- settings: --read-only lasts one session; config.json is written atomically
+with tempfile.TemporaryDirectory() as tmp:
+    saved_paths = config.DATA_DIR, config.CONFIG_PATH
+    config.DATA_DIR, config.CONFIG_PATH = Path(tmp), Path(tmp) / "config.json"
+    try:
+        c0 = config.load()
+        config.save(dict(c0, read_only=False))
+        sess = config.read_only_session(config.load())         # run.py --read-only
+        sess["planner"] = "robot"                              # e.g. the link or the planner changed in this session
+        config.save(sess)
+        disk = json.loads(config.CONFIG_PATH.read_text(encoding="utf-8"))
+        check("--read-only lasts one session: the file keeps read_only false while other changes are saved",
+              sess["read_only"] is True and disk["read_only"] is False and disk["planner"] == "robot", str(disk))
+        check("...and keys starting with '_' never reach the file", not any(k.startswith("_") for k in disk)
+              and set(disk) == set(config.DEFAULTS), str(sorted(disk)))
+        sess.pop("_read_only_session")                         # the operator turned read-only on in Settings
+        config.save(sess)
+        check("once the operator sets read-only in Settings, it is saved", config.load()["read_only"] is True)
+        before, real_replace = config.CONFIG_PATH.read_text(encoding="utf-8"), config.os.replace
+
+        def crash(*a):
+            raise OSError("power cut while saving")
+        config.os.replace = crash
+        try:
+            config.save(dict(sess, planner="console"))
+            crashed = False
+        except OSError:
+            crashed = True
+        finally:
+            config.os.replace = real_replace
+        check("config.json is written atomically: a save that fails halfway leaves the old file whole",
+              crashed and config.CONFIG_PATH.read_text(encoding="utf-8") == before and config.load()["planner"] == "robot")
+        config.save(dict(sess, planner="console"))
+        check("...a normal save replaces it and leaves no temporary file",
+              config.load()["planner"] == "console" and not config.CONFIG_PATH.with_name("config.json.tmp").exists())
+    finally:
+        config.DATA_DIR, config.CONFIG_PATH = saved_paths
+
+# ---------------------------------------------------- trips: the navigator starts a trip before its goal is sent
+from x2console.bridge import BridgeState  # noqa: E402
+from x2console.mapstore import MapStore  # noqa: E402
+from x2console.robot import TRIP_DONE_S, TRIP_IDLE_S, Robot  # noqa: E402
+
+with tempfile.TemporaryDirectory() as tmp:
+    rb = Robot({"robot": "x2"}, None, live.LiveState(), BridgeState(), rooms.Rooms(Path(tmp) / "rooms.json"),
+               store=MapStore(Path(tmp) / "maps"))
+    ends = {}
+    for state, age in (("IDLE", 5.0), ("IDLE", TRIP_IDLE_S + 1), ("SUCCESS", 1.0), ("SUCCESS", TRIP_DONE_S + 1),
+                       ("FAILED", TRIP_DONE_S + 1), ("RUNNING", 30.0)):
+        rb.start_trip({"name": "Lab", "x": 1.0, "y": 2.0}, "77")
+        rb.trip["started"] -= age
+        rb.nav_task, rb.nav_state = "77", state
+        rb._update_trip()
+        ends[(state, age)] = rb.trip["ended"] is not None
+    check("a trip whose task is still IDLE 5 s on is kept: the goal may not have reached the robot yet",
+          ends[("IDLE", 5.0)] is False and TRIP_IDLE_S >= 6, str(ends))
+    check("...IDLE ends it only after TRIP_IDLE_S (8 s); SUCCESS / FAILED after 3 s as before; RUNNING never",
+          ends[("IDLE", TRIP_IDLE_S + 1)] and not ends[("SUCCESS", 1.0)] and ends[("SUCCESS", TRIP_DONE_S + 1)]
+          and ends[("FAILED", TRIP_DONE_S + 1)] and not ends[("RUNNING", 30.0)], str(ends))
 
 # ---------------------------------------------------- goals: the X2's navigation takes them without answering
 # (robot log 2026-12-09 20:19:27: "disable rpc, send pnc task response msg directly"), so the console names the task
 import http.server  # noqa: E402
-import json  # noqa: E402
-import socket  # noqa: E402
-import threading  # noqa: E402
-import time  # noqa: E402
 
 
 class FakePnc(http.server.BaseHTTPRequestHandler):

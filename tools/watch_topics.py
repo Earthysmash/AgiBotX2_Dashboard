@@ -2,7 +2,7 @@
 to see what the robot does when someone says its wake word ("Lingxi Lingxi"). It only subscribes; nothing is sent
 to the robot.
 
-    C:\\X2\\X2Console\\.venv\\Scripts\\python.exe -u tools\\watch_topics.py [--host 10.0.1.40] [--minutes 10] [--match words]
+    .venv\\Scripts\\python.exe -u tools\\watch_topics.py [--host 10.0.1.40] [--minutes 10] [--match words]
 
 Topics are picked by words in their name or message type (--match, comma-separated). A message is printed only
 when it differs from the topic's previous one (times and stamps aside); the microphones and repeats are only counted,

@@ -33,12 +33,16 @@ const LINK_TABS: { id: "lan" | "wifi"; label: string; name: string }[] = [
   { id: "wifi", label: "AP", name: "robot Wi-Fi hotspot (192.168.88.x)" },
 ];
 
-/** LAN / AP: which way the console reaches the robot. One click switches the addresses (no Save needed). */
 /** The console uses the robot's hotspot but this PC's Wi-Fi is not on it: nothing on the robot can answer. */
 const offRobotAp = (s: { link?: string; pc_wifi?: { on_robot_ap: boolean } | null }) => s.link === "wifi" && !!s.pc_wifi && !s.pc_wifi.on_robot_ap;
 
+/** The console's trip / tour job states in which it may still send the robot somewhere (navigator.busy()). */
+const JOB_BUSY = ["planning", "running", "paused", "dwell"];
+const STALE = "The console server is not answering - these are the last values it sent";
+
+/** LAN / AP: which way the console reaches the robot. One click switches the addresses (no Save needed). */
 function LinkSwitch() {
-  const { state, notify, refresh } = useApp();
+  const { state, offline, notify, refresh } = useApp();
   const [busy, setBusy] = useState(false);
   if (!state) return null;
   const cur = state.link ?? "custom";
@@ -79,7 +83,7 @@ function LinkSwitch() {
             type="button"
             role="tab"
             aria-selected={on}
-            disabled={busy}
+            disabled={busy || offline}
             onClick={() => pick(t.id)}
             title={`${t.name}: ${reach ? "the robot answers from this PC" : reach === false ? "the robot does not answer from this PC" : "checking…"}${t.id === "wifi" && offAp ? ` - ${offAp}` : ""}${on ? " (in use)" : " - click to switch"}`}
             className={cx(
@@ -102,7 +106,7 @@ const KIND_TONE: Record<string, string> = {
 };
 
 export function Header({ onToggle }: { onToggle: () => void }) {
-  const { state, dark, toggleDark, run, notify } = useApp();
+  const { state, offline, dark, toggleDark, run, notify } = useApp();
   const d1 = useD1();
   const switchTo = useSwitchRobot();
   const robot = state?.robot ?? "x2";
@@ -110,7 +114,7 @@ export function Header({ onToggle }: { onToggle: () => void }) {
   const [bellOpen, setBellOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [lines, setLines] = useState<string[]>([]);
-  const [seen, setSeen] = useState(0);
+  const [seenLast, setSeenLast] = useState<string | null>(null);     // the newest log line when the bell was last looked at
   const bellRef = useOutside(bellOpen, () => setBellOpen(false));
   const menuRef = useOutside(menuOpen, () => setMenuOpen(false));
 
@@ -121,7 +125,13 @@ export function Header({ onToggle }: { onToggle: () => void }) {
     return () => clearInterval(t);
   }, []);
 
-  const navigating = robot === "x2" && state && ["RUNNING", "PAUSED"].includes(state.nav.state);
+  // STOP shows while anything may still move the robot: the console's trip / tour (also while it plans a leg or waits
+  // at a stop - the robot's own state then reads SUCCESS / IDLE), a trip leg the robot was given, or the robot's
+  // navigation itself (read every 2 s, so it lags at the start of each leg)
+  const navigating =
+    robot === "x2" &&
+    !!state &&
+    ((!!state.job && JOB_BUSY.includes(state.job.state)) || (!!state.trip && !state.trip.ended) || ["RUNNING", "PAUSED"].includes(state.nav.state));
   const m = d1.target?.motion;
   const d1Stoppable = robot === "d1" && d1.up && (m?.online || m?.requested);
   const stopD1 = async () => {
@@ -132,7 +142,14 @@ export function Header({ onToggle }: { onToggle: () => void }) {
       notify("error", errorToast(e, "Couldn't send STOP to the D1"));
     }
   };
-  const unread = Math.max(0, lines.length - seen);
+  // unread = the lines after the newest one already seen; the log keeps only its last 300 lines, so its length stops
+  // growing and can't be used as a counter
+  const newest = lines.length ? lines[lines.length - 1] : null;
+  const seenAt = seenLast === null ? -1 : lines.lastIndexOf(seenLast);
+  const unread = seenAt < 0 ? lines.length : lines.length - 1 - seenAt;
+  useEffect(() => {
+    if (bellOpen) setSeenLast(newest);         // lines that arrive while the list is open are seen too
+  }, [bellOpen, newest]);
   const loc = state?.localized;
   const onWorking = !!loc?.id && loc.id === state?.working.id;
 
@@ -149,7 +166,7 @@ export function Header({ onToggle }: { onToggle: () => void }) {
             <Menu className="h-5 w-5" />
           </button>
           {state && robot === "d1" && (
-            <div className="hidden min-w-0 items-center gap-2 lg:flex">
+            <div className={cx("hidden min-w-0 items-center gap-2 lg:flex", offline && "opacity-50 grayscale")} title={offline ? STALE : undefined}>
               <Pill tone={d1.up ? "success" : "light"} label="D1 server" value={d1.service?.running ? "Running" : d1.service?.external ? "External" : d1.up ? "Running" : "Stopped"} />
               <Pill tone={!d1.health ? "light" : d1.health.stale ? "warning" : "success"} label="Camera" value={!d1.health ? "—" : d1.health.stale ? "Stale" : "Live"} />
               <Pill
@@ -161,7 +178,7 @@ export function Header({ onToggle }: { onToggle: () => void }) {
             </div>
           )}
           {state && robot === "x2" && (
-            <div className="hidden min-w-0 items-center gap-2 lg:flex">
+            <div className={cx("hidden min-w-0 items-center gap-2 lg:flex", offline && "opacity-50 grayscale")} title={offline ? STALE : undefined}>
               <LinkSwitch />
               <Pill
                 tone={state.api.ok ? "success" : state.api.ok === false ? (state.api.short && !offRobotAp(state) ? "warning" : "error") : "light"}
@@ -225,7 +242,7 @@ export function Header({ onToggle }: { onToggle: () => void }) {
               aria-label="Recent commands"
               onClick={() => {
                 setBellOpen((o) => !o);
-                setSeen(lines.length);
+                setSeenLast(newest);
               }}
               className="relative flex h-11 w-11 items-center justify-center rounded-full border border-gray-200 bg-white text-gray-500 transition hover:bg-gray-100 hover:text-gray-700 dark:border-gray-800 dark:bg-gray-900 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-white"
             >

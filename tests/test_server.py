@@ -16,7 +16,7 @@ sys.path.insert(0, str(ROOT))
 import uvicorn  # noqa: E402
 
 from x2console import config, rooms  # noqa: E402
-from x2console.aimdk import ActivityLog, AimDK  # noqa: E402
+from x2console.aimdk import ActivityLog, AimDK, RpcError  # noqa: E402
 from x2console.bridge import BridgeState  # noqa: E402
 from x2console.live import LiveState  # noqa: E402
 from x2console.robot import Robot  # noqa: E402
@@ -61,7 +61,8 @@ api = AimDK(cfg, log)
 live = LiveState()
 robot = Robot(cfg, api, live, BridgeState(), rooms.Rooms(tmp / "rooms.json"))
 sent, actions = [], []
-api.navigate_to = lambda map_id, x, y, yaw, confirmed=False: (sent.append((map_id, x, y, yaw, confirmed)), "77")[1]
+api.navigate_to = lambda map_id, x, y, yaw, confirmed=False, task_id=None: (sent.append((map_id, x, y, yaw, confirmed, task_id)),
+                                                                              str(task_id))[1]
 api.navigation_state = lambda task_id="0": (task_id, "RUNNING")
 api.navigation_action = lambda action, task_id, confirmed=False: actions.append((action, task_id, confirmed))
 
@@ -77,13 +78,13 @@ class FakeAsr:                                           # Thai speech-to-text s
     def transcribe(self, audio, prompt="", hints=None):
         self.calls.append((len(audio), hints["th"] if hints else prompt, hints))
         self.last_language = "th"
-        return (self.script.pop(0) if self.script else "หลิงชีหลิงชี พาไป Lab หน่อยครับ"), 0.01
+        return (self.script.pop(0) if self.script else "พาไปห้อง Lab หน่อยครับ"), 0.01
 
-    def transcribe_command(self, audio):                 # voice commands: the fast Thai-model pass
+    def transcribe_command(self, audio):                 # voice commands and the tests: the fast Thai-model pass
         self.calls.append((len(audio), "command", None))
-        return (self.script.pop(0) if self.script else "หลิงชีหลิงชี พาไป Lab หน่อยครับ"), 0.01, {"logprob": -0.1, "no_speech": 0.01}
+        return (self.script.pop(0) if self.script else "พาไปห้อง Lab หน่อยครับ"), 0.01, {"logprob": -0.1, "no_speech": 0.01}
 
-    def speech_seconds(self, audio):
+    def speech_seconds(self, audio, threshold=0.5):
         return 1.0
 
 
@@ -104,7 +105,7 @@ def make_ready(ready=True):
     robot.api_ok, robot.working, robot.nav_state = True, "42", "IDLE"
     robot.maps = [{"id": "42", "name": "lobby"}]
     with live.lock:
-        live.status, live.mode = "online", "STAND_DEFAULT"
+        live.status, live.mode, live.last_at = "online", "STAND_DEFAULT", time.time()
         live.task = {"loc_map_id": 42 if ready else 7, "loc_map_name": "lobby", "main_state": 0, "slam_state": 3}
 
 
@@ -155,13 +156,17 @@ for _ in range(100):                     # the trip runs in the background
     time.sleep(0.02)
 ok = st == 200 and sent and sent[0][0] == "42" and sent[0][1:3] == (1.5, -2.0) and abs(sent[0][3] - 1.5708) < 1e-3 and sent[0][4]
 check("Go sends the room pose, confirmed (no robot position: straight to the robot planner)", ok, f"{st} {s} {sent}")
-check("trip is tracked", robot.trip and robot.trip["task_id"] == "77" and robot.trip["room"] == "Meeting A", str(robot.trip))
+TID = str(sent[0][5]) if sent else ""
+check("the console names the task itself (the X2 never answers a goal) and tracks the trip by it",
+      TID and robot.trip and robot.trip["task_id"] == TID and robot.trip["room"] == "Meeting A", str(robot.trip))
+st, s = request("POST", "/api/cmd/set-working", {"map_id": "42"}, CC)
+check("map and relocalization commands are refused while a trip runs", st == 409 and "trip is running" in s.get("error", ""), str(s))
 st, s = request("POST", "/api/cmd/navigate", {"room": "Meeting A"}, CC)
 check("second Go refused while a trip runs", st == 409 and "already running" in s.get("error", ""), str(s))
 st, s = request("GET", "/api/state")
 check("state shows the job", s.get("job", {}).get("state") == "running" and s["ready"] is False, str(s.get("job")))
 st, s = request("POST", "/api/cmd/nav-cancel", {}, CC)
-check("STOP cancels the job and the robot task", st == 200 and actions and actions[-1][:2] == ("ActionCancel", "77")
+check("STOP cancels the job and the robot task", st == 200 and actions and actions[-1][:2] == ("ActionCancel", TID)
       and request("GET", "/api/state")[1]["job"]["state"] == "cancelled", f"{s} {actions}")
 
 st, s = request("POST", "/api/pose", {"x": 1, "y": 2, "yaw_deg": 90}, C)
@@ -172,6 +177,43 @@ st, s = request("POST", "/api/cmd/tour", {"route": "Tour 1"}, C)
 check("tour without confirmation refused", st == 403 and len(sent) == 1, str(s))
 st, s = request("POST", "/api/rooms/update", {"old_name": "Meeting A", "name": "Meeting A", "x": 1.5, "y": -2, "yaw_deg": 180}, C)
 check("waypoint heading updated", st == 200 and abs(robot.rooms.list("42")[0]["yaw"] - math.pi) < 1e-3, str(s))
+st, s = request("POST", "/api/rooms/update", {"old_name": "Meeting A", "name": "Meeting B", "x": 1.5, "y": -2, "yaw_deg": 180}, C)
+check("renaming a waypoint renames it in its tours too", st == 200
+      and request("GET", "/api/routes")[1]["routes"][0]["stops"][0]["waypoint"] == "Meeting B", str(s))
+
+# STOP with read-only turned on mid-trip, and a STOP the robot didn't take (senior review, 2026-12-16)
+make_ready()
+robot.forget_pose("test")
+n_sent = len(sent)
+request("POST", "/api/cmd/navigate", {"room": "Meeting B"}, CC)
+for _ in range(100):
+    if len(sent) > n_sent and robot.trip and not robot.trip.get("ended"):
+        break
+    time.sleep(0.02)
+TID2 = str(sent[-1][5]) if len(sent) > n_sent else ""
+cfg["read_only"] = True
+real_action = api.navigation_action
+
+
+def refuse(action, task_id, confirmed=False):
+    raise RpcError(f"{action}: robot unreachable at 127.0.0.1:9 (timed out)")
+
+
+api.navigation_action = refuse
+st, s = request("POST", "/api/cmd/nav-cancel", {}, CC)
+check("a STOP the robot didn't take: an error, and the trip stays followed so STOP can be pressed again",
+      st == 502 and TID2 and robot.trip and not robot.trip.get("ended") and robot.trip["task_id"] == TID2, f"{st} {robot.trip}")
+api.navigation_action = real_action
+st, s = request("POST", "/api/cmd/nav-cancel", {}, CC)
+check("STOP works in read-only mode too, and names the same task again",
+      st == 200 and actions[-1][:2] == ("ActionCancel", TID2) and robot.trip.get("ended"), f"{s} {actions[-1:]}")
+cfg["read_only"] = False
+cfg["robot"] = "d1"
+st, s = request("POST", "/api/cmd/navigate", {"room": "Meeting B"}, CC)
+check("with the D1 EDU selected, X2 commands are refused (its state isn't followed then)",
+      st == 409 and "D1" in s.get("error", ""), str(s))
+check("...and voice commands can't start an X2 trip", "D1" in APP.state.voice_agent.problem())
+cfg["robot"] = "x2"
 
 st, s = request("POST", "/api/cmd/relocalize", {"map_id": "99"}, CC)
 check("relocalize only on the working map", st == 400, str(s))
@@ -181,7 +223,10 @@ st, s = request("POST", "/api/cmd/start-mapping", {}, CC)
 check("read-only blocks commands", st == 403 and "Read-only" in s.get("error", ""), str(s))
 cfg["read_only"] = False
 
-st, s = request("DELETE", "/api/rooms?name=Meeting%20A&map_id=42", None, C)
+st, s = request("DELETE", "/api/rooms?name=Meeting%20B&map_id=42", None, C)
+check("a waypoint a tour stops at isn't deleted (the tour would break)", st == 409 and "Tour 1" in s.get("error", ""), str(s))
+request("DELETE", "/api/routes?name=Tour%201&map_id=42", None, C)
+st, s = request("DELETE", "/api/rooms?name=Meeting%20B&map_id=42", None, C)
 check("room deleted", st == 200 and robot.rooms.list("42") == [], str(s))
 
 st, s = request("POST", "/api/settings", {"api_host": "", "map_port": 50000}, C)
@@ -249,6 +294,15 @@ robot.api_ok, robot.api_error = True, ""
 make_ready()
 st, s = request("GET", "/api/reloc/scan")
 check("LiDAR overlay data answers (nothing yet)", st == 200 and s["points"] == [] and s["slam"] is None, str(s)[:120])
+# a sweep goes with the pose the robot had when it came: a robot that walked or turned since doesn't drag its dots into
+# open space (robot test 2026-12-16)
+_now = time.time()
+robot.bridge.scan2d = ([(1.0, 0.0)] * 30, _now - 0.8, {"x": 1.0, "y": 2.0, "yaw": 0.0, "at": _now - 0.8})
+robot.bridge.slam_pose = {"x": 1.4, "y": 2.0, "yaw": 0.5, "q": (0, 0, 0, 1), "at": _now}
+st, s = request("GET", "/api/reloc/scan")
+check("the LiDAR dots come with where the robot was for that sweep; the arrow with where it is now",
+      st == 200 and s.get("scan_pose") == {"x": 1.0, "y": 2.0, "yaw": 0.0} and abs(s["slam"]["x"] - 1.4) < 1e-9, str(s)[:200])
+robot.bridge.scan2d, robot.bridge.slam_pose = None, None
 st, s = request("POST", "/api/reloc/match", {"mode": "global"}, C)
 check("alignment needs a fresh LiDAR scan", st == 409 and "No LiDAR scan" in s.get("error", "") and s.get("hint"), str(s)[:160])
 st, s = request("POST", "/api/cmd/relocalize-pose", {"x": 1, "y": 2, "yaw": 0.5}, C)
@@ -302,10 +356,15 @@ check("the robot's SLAM found itself: the checklist counts it (its navigation ne
       loc_item.get("ok") and "its SLAM" in loc_item.get("text", "") and s["localized"]["how"] == "slam"
       and s["localized"]["id"] == "42", str(loc_item) + str(s["localized"])[:160])
 robot.scan_match = {"on": 0.2, "score": 0.2, "points": 500, "at": time.time(), "map_id": "42"}
+robot.bad_fits = 1
 st, s = request("GET", "/api/state")
-check("SLAM running but its LiDAR misses the walls: not localized", s["localized"]["id"] is None
+check("one LiDAR reading that misses the walls (a dock, a crowd) doesn't take the localization away",
+      s["localized"]["id"] == "42", str(s["localized"])[:200])
+robot.bad_fits = 2
+st, s = request("GET", "/api/state")
+check("SLAM running but its LiDAR misses the walls twice in a row: not localized", s["localized"]["id"] is None
       and "doesn't fit" in s["localized"]["text"], str(s["localized"])[:200])
-robot.scan_match = None
+robot.scan_match, robot.bad_fits = None, 0
 robot.slam_confirmed = None
 st, s = request("GET", "/api/state")
 check("SLAM running, never seen relocalizing, no LiDAR check: not confirmed", s["localized"]["id"] is None
@@ -455,13 +514,15 @@ check("last working map remembered for when the map service is down", s["last_wo
 make_ready()
 robot.rooms.add("42", "Neptune", 1.0, 2.0, 0.0)
 st, ad = request("GET", "/api/assistant")
-check("assistant lists the working map's rooms, switches off; voice commands, trip speech and greeting linked", st == 200
+check("assistant lists the working map's rooms, switches off", st == 200
       and any(r["name"] == "Neptune" for r in ad["rooms"]) and not any(ad["switches"].values())
-      and ad["links"] == {"voice": True, "speak": True, "greet": True} and ad["live"]["dialog"] == "idle"
+      and ad["map_id"] == "42" and ad["live"]["dialog"] == "idle"
       and ad["greet_hours"] == ["07:00", "20:00"], str(ad)[:200])
 st, sv = request("POST", "/api/assistant", {"phrases": {"Neptune": "เนปจูน, ห้องเนปจูน"}, "replies": {"go": "ตามมาเลย {room}"}})
 check("saving needs the console header", st == 403, str(sv)[:120])
-st, sv = request("POST", "/api/assistant", {"phrases": {"Neptune": "เนปจูน, ห้องเนปจูน"}, "replies": {"go": "ตามมาเลย {room}"}}, C)
+st, sv = request("POST", "/api/assistant", {"map_id": "7", "phrases": {"Neptune": "x y"}}, C)
+check("phrases from a page opened on another working map are refused (they'd blank this map's)", st == 409, str(sv)[:120])
+st, sv = request("POST", "/api/assistant", {"map_id": "42", "phrases": {"Neptune": "เนปจูน, ห้องเนปจูน"}, "replies": {"go": "ตามมาเลย {room}"}}, C)
 st2, ad = request("GET", "/api/assistant")
 check("phrases and replies saved", st == 200 and next(r for r in ad["rooms"] if r["name"] == "Neptune")["phrases"] == ["เนปจูน", "ห้องเนปจูน"]
       and ad["replies"]["go"] == "ตามมาเลย {room}", str(ad)[:200])
@@ -469,6 +530,9 @@ n_sent = len(sent)
 st, tr = request("POST", "/api/assistant/try", {"text": "พาไปห้องเนปจูนหน่อย"}, C)
 check("dry run: the room, and the robot asks to confirm it first; nothing sent", st == 200 and tr["match"]["room"] == "Neptune"
       and tr["reply"] == "คุณจะไปห้อง Neptune ใช่ไหมครับ" and "confirm" in tr["action"] and len(sent) == n_sent, str(tr)[:200])
+st, tr = request("POST", "/api/assistant/try", {"text": "เดี๋ยวผมแวะเนปจูนก่อนนะ"}, C)
+check("dry run uses the live rules: a sentence that only mentions a room asks nothing", st == 200 and tr["reply"] == ""
+      and "not a request" in tr["action"], str(tr)[:200])
 st, tr = request("POST", "/api/assistant/try", {"text": "  "}, C)
 check("dry run needs a sentence", st == 400, str(tr)[:120])
 robot.rooms.remove("42", "Neptune")
@@ -646,19 +710,18 @@ for _ in range(80):
         break
     time.sleep(0.1)
 L = v.get("listen", {})
-check("listening test: robot mic -> Thai text -> the room it would lead to (nothing sent)",
-      st == 200 and L.get("state") == "done" and L.get("heard", "").startswith("หลิงชี") and L.get("wake") is True
-      and (L.get("answer") or {}).get("match", {}).get("room") == "Lab" and L.get("mic") == 1 and len(sent) == sent_before
+check("listening test: robot mic -> text -> what the robot would do, by the live rules (nothing sent)",
+      st == 200 and L.get("state") == "done" and L.get("heard") == "พาไปห้อง Lab หน่อยครับ" and L.get("wake") is False
+      and (L.get("answer") or {}).get("match", {}).get("room") == "Lab"
+      and (L.get("answer") or {}).get("reply") == "คุณจะไปห้อง Lab ใช่ไหมครับ" and L.get("mic") == 1 and len(sent) == sent_before
       and abs(L.get("recorded", 0) - 2.0) < 0.05, str(L)[:220])
-check("the speech-to-text was told the wake word and the room names", FAKE_ASR.calls and "Lab" in FAKE_ASR.calls[-1][1]
-      and "หลิงชี" in FAKE_ASR.calls[-1][1], str(FAKE_ASR.calls[-1:]))
+check("...with the live voice commands' speech-to-text (the fast Thai pass, no hint)", FAKE_ASR.calls
+      and FAKE_ASR.calls[-1][1] == "command", str(FAKE_ASR.calls[-1:]))
 _vers = L.get("versions") or []
 check("AgiBot's own cleaned sound first (the clearest), then ours and the sound as it arrived, to compare",
       [x.get("key") for x in _vers] == ["robot", "clean", "raw"] and all(not x.get("pending") and x.get("heard") for x in _vers)
       and len(FAKE_ASR.calls) - _calls_before == 3 and L.get("comparing") is False and L.get("robot_msgs") == 10
       and "1 pieces missing" in _vers[0].get("label", "") and all(x.get("language") == "th" for x in _vers), str(_vers)[:300])
-check("speech-to-text gets a Thai and an English hint and picks the language itself",
-      set(FAKE_ASR.calls[-1][2]) == {"th", "en"} and "Lab" in FAKE_ASR.calls[-1][2]["en"], str(FAKE_ASR.calls[-1][2]))
 check("sound lost on the way is counted (one piece of 67) and patched: the cleaned one keeps the full 2 s",
       (L.get("lost") or {}).get("chunks") == 1 and (L.get("lost") or {}).get("of") == 67 and _vers[1].get("secs") == 2.0,
       str(L.get("lost")) + " " + str([x.get("secs") for x in _vers]))
@@ -707,10 +770,10 @@ def _post_audio(data, headers):
 
 _calls_before = len(FAKE_ASR.calls)
 st, s = _post_audio(_buf.getvalue(), {"Content-Type": "audio/wav", "X-X2-Console": "1"})
-check("this PC's microphone: the recording is turned into text, the wake word and the room it would lead to",
-      st == 200 and s.get("source") == "pc" and s.get("wake") is True and s.get("room") == "Lab" and abs(s.get("secs", 0) - 1.0) < 0.05
+check("this PC's microphone: the recording is turned into text and what the robot would do",
+      st == 200 and s.get("source") == "pc" and s.get("wake") is False and s.get("room") == "Lab" and abs(s.get("secs", 0) - 1.0) < 0.05
       and -10.0 < (s.get("level") or 0) < -8.0 and len(FAKE_ASR.calls) == _calls_before + 1
-      and FAKE_ASR.calls[-1][1] == "หลิงชีหลิงชี พาไปห้อง Lab" and len(sent) == sent_before, str(s)[:250])
+      and FAKE_ASR.calls[-1][1] == "command" and "asked to confirm" in s.get("action", "") and len(sent) == sent_before, str(s)[:250])
 _tr = request("GET", "/api/voice")[1].get("transcript", [])
 check("the transcript has what the robot heard and what this PC heard, oldest first",
       [e.get("source") for e in _tr][-2:] == ["robot", "pc"] and _tr[-1].get("room") == "Lab", str([(e.get("source"), e.get("room")) for e in _tr]))
@@ -725,19 +788,22 @@ check("the transcript can be cleared", st == 200 and request("GET", "/api/voice"
 import asyncio  # noqa: E402
 make_ready()
 robot.forget_pose("test")                        # no position: the trip goes straight to the robot's planner
-request("POST", "/api/assistant", {"replies": {"go": "เชิญตามผมมานะครับ"}}, C)   # an earlier test changed it
+request("POST", "/api/assistant", {"voice": True, "replies": {"go": "เชิญตามผมมานะครับ"}}, C)   # an earlier test changed it
+# (the switch on: the trip is checked against it at the last moment; no background loop runs in these tests)
 said, sent_before = [], len(sent)
 srv.call_service = fake_tts
 agent = APP.state.voice_agent
 run = lambda coro: asyncio.run_coroutine_threadsafe(coro, APP.state.loop).result(15)
+import numpy as np  # noqa: E402
+MICS = np.random.default_rng(5).standard_normal((32000, 4)).astype(np.float32) * 0.05   # 2 s of the robot's 4 mics
 FAKE_ASR.script = ["พาไปห้อง Lab หน่อยครับ", "ใช่ครับ"]      # reception: no wake word ("lingxi lingxi" is AgiBot's)
-run(agent.handle((bytes(32000), time.time() - 1.0, time.time())))
+run(agent.handle((MICS, time.time() - 1.0, time.time())))
 lines = [r[1]["tts_req"] for r in said]
 check("a room heard in the robot's conversation: it asks back, cutting in on its own assistant",
       [x["text"] for x in lines] == ["คุณจะไปห้อง Lab ใช่ไหมครับ"] and lines[0]["is_interrupted"] is True and not sent[sent_before:]
       and request("GET", "/api/assistant/live")[1].get("dialog") == "confirming", str(lines))
 _, live_now = request("GET", "/api/assistant/live")
-run(agent.handle((bytes(32000), time.time(), agent.speaking_until + 1.0)))
+run(agent.handle((MICS, time.time(), agent.speaking_until + 1.0)))
 for _ in range(100):
     if sent[sent_before:]:
         break
@@ -750,12 +816,27 @@ check("both utterances are in the transcript as voice commands", [e.get("source"
       and "guiding to Lab" in _tr[-1].get("action", ""), str([(e.get("source"), e.get("action")) for e in _tr]))
 FAKE_ASR.script = ["พาไปห้อง Lab หน่อย"]
 n_said, n_calls = len(said), len(FAKE_ASR.calls)
-run(agent.handle((bytes(32000), time.time(), agent.speaking_until + 2.0)))
+run(agent.handle((MICS, time.time(), agent.speaking_until + 2.0)))
 check("while the robot walks that trip it doesn't even transcribe (footsteps), says nothing, starts nothing",
       len(said) == n_said and len(FAKE_ASR.calls) == n_calls and len(sent[sent_before:]) == 1
       and request("GET", "/api/assistant/live")[1].get("skipped", {}).get("walking") == 1, str([r[1]["tts_req"]["text"] for r in said]))
 FAKE_ASR.script = []
 request("POST", "/api/cmd/nav-cancel", {}, CC)
+check("the trip a voice command started is stopped like any other", APP.state.nav.job["state"] == "cancelled",
+      str(APP.state.nav.job.get("state")))
+APP.state.nav.job["ended"] -= 120                # long ago: no "just guided a visitor" quiet time for the greeting tests
+request("POST", "/api/assistant", {"voice": False}, C)
+# the robot's own report of when its line starts and ends sets the "still talking" window (robot test 2026-12-16)
+note, _n = APP.state.note_agibot, time.time()
+agent.speaking_until = _n + 5.0                  # what the text alone suggested
+note(srv.TTS_STATUS, {"trace_id": "x2c-1", "tts_status": {"value": 1}, "text": "คุณจะไปห้อง Lab ใช่ไหมครับ"}, _n)
+note(srv.TTS_STATUS, {"trace_id": "x2c-1", "tts_status": {"value": 3}, "text": ""}, _n + 1.0)
+check("the robot saying its line has ended closes the talking window at once (+0.1 s; the mics mute 0.18 s more)",
+      abs(agent.speaking_until - (_n + 1.1)) < 0.01, str(agent.speaking_until - _n))
+note(srv.TTS_STATUS, {"trace_id": "_1765_42", "tts_status": {"value": 2}, "text": ""}, _n - 100.0)   # long ago: no
+check("AgiBot's own speech still marks its conversation", abs((request("GET", "/api/assistant/live")[1].get("agibot_at") or 0)
+      - (_n - 100.0)) < 0.01)                    # quiet time left over for the greeting tests below
+agent.speaking_until = 0.0
 
 # ---- face greeting: close, looking at the robot, stayed -> the greet line once (speech only)
 from x2console.greeter import Face  # noqa: E402
@@ -788,6 +869,9 @@ bow = next((r[1] for r in said if r[0].endswith("SetMcPresetMotion")), None)
 check("a visitor in a blue top: 'วันนี้เสื้อสีน้ำเงินดูดีมากเลยครับ', then the bow (motion 3001, area 11, not interrupting)",
       d4["greet"] and said and "เสื้อสีน้ำเงิน" in said[0][1]["tts_req"]["text"] and bow and bow["motion"] == {"value": 3001}
       and bow["area"] == {"value": 11} and bow["interrupt"] is False, f"{names} {said[0][1] if said else ''}")
+check("a greeting waits behind other speech (doesn't cut it off), and the log doesn't say what the visitor wore",
+      said and said[0][1]["tts_req"]["is_interrupted"] is False and not any("น้ำเงิน" in line for line in log.lines()),
+      str(log.lines()[-4:]))
 said.clear()
 third = Face((0.75, 0.30, 0.12, 0.18), distance_m=1.0)
 agent.speaking_until = 0.0
@@ -810,24 +894,6 @@ with live.lock:
     live.mode = "STAND_DEFAULT"
 request("POST", "/api/assistant", {"greet_gesture": "none"}, C)
 srv.call_service = real_call
-# ---- face greeting structure: which head camera to rely on (from the frames the bridge brings), read-only
-from PIL import Image as _Image  # noqa: E402
-_img = _Image.new("RGB", (640, 480), (120, 110, 100))
-for _i in range(0, 640, 40):
-    _img.paste((30 + _i % 200, 200 - _i % 150, 90), (_i, 100, _i + 20, 380))
-_jb = _io.BytesIO()
-_img.save(_jb, "JPEG")
-_now = time.time()
-for _k in range(4):
-    for _name in srv.CAMERAS:
-        robot.bridge.frames[_name] = (_jb.getvalue(), _now - 3 + _k)
-    request("GET", "/api/greeter")
-robot.bridge.camera_wanted_until = 0.0
-st, s = request("GET", "/api/greeter?watch=1")
-check("face greeting: the 5 head cameras are scored and the eye-height head-centre one is relied on when all send good pictures",
-      st == 200 and len(s.get("cameras", [])) == 5 and s.get("chosen") == "Head centre"
-      and s["cameras"][-1]["camera"] == "Head rear" and s.get("detector") == "none", str(s)[:200])   # loads once greeting is on
-check("checking the cameras keeps them subscribed, like the Sensors page", robot.bridge.camera_wanted_until > time.time())
 robot.bridge.frames.clear()
 robot.bridge.ws = None
 robot.rooms.remove("42", "Lab")

@@ -99,7 +99,7 @@ function RobotSwitch({ wide }: { wide: boolean }) {
 export function Sidebar({ page, open, mobileOpen, onHover, onNavigate }: {
   page: PageId; open: boolean; mobileOpen: boolean; onHover: (v: boolean) => void; onNavigate: () => void;
 }) {
-  const { state } = useApp();
+  const { state, offline } = useApp();
   const d1 = useD1();
   const robot: RobotId = state?.robot ?? "x2";
   const wide = open || mobileOpen;
@@ -133,6 +133,10 @@ export function Sidebar({ page, open, mobileOpen, onHover, onNavigate }: {
   } else {
     dotCls = !d1.up ? "bg-gray-400" : m?.online ? (m.state === "FAULT" ? "bg-error-500" : "bg-success-500") : "bg-warning-500";
     statusText = !d1.up ? "D1 server stopped" : m?.online ? `Bridge ${m.state}${m.requested ? " · armed" : ""}` : "Bridge offline";
+  }
+  if (offline) {                          // the last state shown would look live: say what is known
+    dotCls = "bg-gray-400";
+    statusText = "Console server not answering";
   }
 
   return (

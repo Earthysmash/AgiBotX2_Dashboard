@@ -103,13 +103,13 @@ export function Mapping() {
     if (!(await confirm({ title: `Relocalize on "${nameOf(mid)}"?`, lines: ["The robot searches for its position on the working map.", "Keep it standing still inside the mapped area, ideally near where mapping started."], ok: "Relocalize" }))) return;
     if (await run("relocalize", { map_id: mid })) setStep("reloc");
   };
-  // a map from files: its PNG and JSON (as saved in data\maps or C:\X2\maps)
+  // a map from files: its PNG and JSON (as this PC keeps them in data\maps)
   const importMap = async (files: FileList | null) => {
     const list = Array.from(files ?? []);
     const png = list.find((f) => /\.png$/i.test(f.name));
     const json = list.find((f) => /\.json$/i.test(f.name));
     if (!png || !json)
-      return notify("warning", { title: "Pick two files", reason: "A map is its PNG image and its JSON together.", hint: "Select both, e.g. receptiontest_1795159381815.png and .json." });
+      return notify("warning", { title: "Pick two files", reason: "A map is its PNG image and its JSON together.", hint: "Select both files of one map, e.g. <map id>.png and <map id>.json from data\\maps." });
     try {
       const info = JSON.parse((await json.text()).replace(/^\uFEFF/, ""));
       const dataUrl: string = await new Promise((ok, bad) => {

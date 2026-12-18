@@ -63,7 +63,7 @@ export function useEventAlerts() {
     if (state.live.status === "offline" && liveWas !== "offline" && !offAp)
       notify("warning", {
         title: liveWas === "online" ? "Live robot state lost" : "Can't get the live robot state",
-        reason: state.live.reason || state.live.error || "The robot's MQTT broker (10.0.1.40:1883) doesn't answer.",
+        reason: state.live.reason || state.live.error || "The robot's MQTT broker doesn't answer (its address is in Settings → Robot connection).",
         hint: state.live.hint || "Battery, mode and localization stay unknown until it reconnects; the console retries on its own.",
         detail: state.live.error,
       });

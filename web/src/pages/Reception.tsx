@@ -9,8 +9,10 @@ import { Badge, Button, Card, CardHeader, Checklist, Empty, IconButton, PageHead
 import { errorToast, useApp } from "../context";
 import { cx, fmtSecs, pretty } from "../util";
 
+const NO_LEG = "Pause works while the robot walks a leg - not while the console plans the route or waits at a stop. Cancel always works.";
+
 export function Reception() {
-  const { state, confirm, run, notify } = useApp();
+  const { state, offline, confirm, run, notify } = useApp();
   const [adding, setAdding] = useState(false);
   const [input, setInput] = useState<PoseInput | null>(null);
   const [bump, setBump] = useState(0);
@@ -68,13 +70,14 @@ export function Reception() {
               )}
               {(job || active) && (
                 <div className="mt-5 flex flex-wrap gap-3">
+                  {/* Pause / Resume act on the leg the robot was given: none while the console plans or waits at a stop */}
                   {(job ? job.state !== "paused" : active?.state === "RUNNING") && (
-                    <Button variant="outline" size="sm" onClick={() => run("nav-pause")}>
+                    <Button variant="outline" size="sm" onClick={() => run("nav-pause")} disabled={!active} title={active ? undefined : NO_LEG}>
                       <Pause className="h-4 w-4" /> Pause
                     </Button>
                   )}
                   {(job ? job.state === "paused" : active?.state === "PAUSED") && (
-                    <Button variant="outline" size="sm" onClick={() => run("nav-resume")}>
+                    <Button variant="outline" size="sm" onClick={() => run("nav-resume")} disabled={!active} title={active ? undefined : NO_LEG}>
                       <Play className="h-4 w-4" /> Resume
                     </Button>
                   )}
@@ -160,7 +163,12 @@ export function Reception() {
                           <td className="py-3 pr-4 text-theme-sm text-gray-500 dark:text-gray-400">{deg(room.yaw ?? 0)}°</td>
                           <td className="py-3">
                             <div className="flex justify-end gap-2">
-                              <Button size="sm" onClick={() => guide(room)} disabled={!state.ready} title={state.ready ? "Guide a visitor here" : "Not ready - see Readiness"}>
+                              <Button
+                                size="sm"
+                                onClick={() => guide(room)}
+                                disabled={!state.ready || offline}
+                                title={offline ? "The console server is not answering" : state.ready ? "Guide a visitor here" : "Not ready - see Readiness"}
+                              >
                                 <Footprints className="h-4 w-4" /> Go
                               </Button>
                               <IconButton title="Delete room" onClick={() => del(room)}>

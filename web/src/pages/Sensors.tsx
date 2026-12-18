@@ -5,8 +5,8 @@ import { BridgeCommands, soc0Host } from "../components/BridgeCommands";
 import { Alert, Badge, Card, CardHeader, Empty, PageHeader, type Tone } from "../components/ui";
 import { useApp } from "../context";
 
-// with the robot's own message types (aimdk_msgs): joints, volume, speech and gestures work through the same bridge
-
+/** The robot's cameras and LiDAR through foxglove_bridge on soc0. The start command below runs it with AgiBot's message
+ *  types (aimdk_msgs), so the same bridge also carries joints, speaker volume, speech and gestures. */
 export function Sensors() {
   const { state } = useApp();
   // the console subscribes to the cameras only while this page is open (keeps the robot's network quiet otherwise)

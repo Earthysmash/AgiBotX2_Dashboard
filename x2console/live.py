@@ -16,6 +16,12 @@ import urllib.parse
 SKIP = ("hand_state", "/joint/", "%2Fjoint%2F")
 MAIN_STATES = {0: "IDLE", 1: "RELOCALIZATION", 2: "MAPPING", 3: "FIX_LINE_INTRO", 4: "RECORDING_PATH", 5: "PILOT"}
 SLAM_STATES = {0: "IDLE", 1: "RELOCALIZATION", 2: "MAPPING", 3: "LOCALIZATION"}
+# The MQTT connection: no first byte of a packet within IDLE_S = idle (time to check the address and the keep-alive).
+# Once a packet has begun, the rest must come within PACKET_S, else the connection is broken (reading on would
+# take the middle of that packet for the next one). Nothing at all for SILENT_S - not even the broker's answer to the
+# keep-alive ping sent every PING_S - means a dead connection. Either way: offline, then reconnect.
+IDLE_S, PACKET_S, PING_S, SILENT_S = 1.0, 10.0, 20.0, 45.0
+MAX_PACKET = 16 * 1024 * 1024                 # a longer packet is not the robot's: the stream is out of step
 
 
 # ------------------------------------------------------------------ decoding
@@ -166,7 +172,6 @@ class LiveState:
         self.channels = {}
         self.last_at = 0.0
         self.robot_pose = None        # {x, y, yaw, at} from /loc_tele/current_pose
-        self.loc_state = None         # /heartbeat/loc_state field 1 (2 while localized; meaning of others unknown)
 
     def snapshot(self):
         with self.lock:
@@ -174,7 +179,7 @@ class LiveState:
                     "robot_state": self.robot_state, "battery": self.battery, "task": dict(self.task),
                     "build_progress": self.build_progress, "realtime": self.realtime, "realtime_at": self.realtime_at,
                     "channels": dict(self.channels), "last_at": self.last_at,
-                    "robot_pose": dict(self.robot_pose) if self.robot_pose else None, "loc_state": self.loc_state}
+                    "robot_pose": dict(self.robot_pose) if self.robot_pose else None}
 
     def apply(self, channel, mtype, data):
         now = time.time()
@@ -199,9 +204,6 @@ class LiveState:
                 p = parse_current_pose(data)
                 if p:
                     self.robot_pose = p | {"at": now}
-            elif channel == "/heartbeat/loc_state":
-                v = data.get("1", 0)
-                self.loc_state = int(v) if isinstance(v, (int, float)) else None
             elif channel == "/aima/mm/building_process":
                 self.build_progress = data.get("2", data.get("1"))
             elif "Map2DRealtimeMapData" in mtype:
@@ -234,15 +236,21 @@ def _recv_exact(sock, n):
     return bytes(data)
 
 
-def _read_packet(sock):
-    h = _recv_exact(sock, 1)[0]
+def _read_packet(sock, first=None):
+    """One MQTT packet -> (header byte, body). first: its header byte when the caller has read it already.
+    Raises ConnectionError for a length MQTT can't have or one over MAX_PACKET (the stream is out of step)."""
+    h = _recv_exact(sock, 1)[0] if first is None else first
     length, mult = 0, 1
-    while True:
+    for _ in range(4):                                # MQTT: at most 4 length bytes
         d = _recv_exact(sock, 1)[0]
         length += (d & 127) * mult
         mult *= 128
         if not d & 128:
             break
+    else:
+        raise ConnectionError("the robot's MQTT broker sent a malformed packet - reconnecting")
+    if length > MAX_PACKET:
+        raise ConnectionError(f"the robot's MQTT broker sent a {length} byte packet - reconnecting")
     return h, _recv_exact(sock, length)
 
 
@@ -256,6 +264,7 @@ class LiveClient:
         self.state = state
         self.address = address if callable(address) else (lambda: address)
         self.stop_flag = threading.Event()
+        self.connected = False        # the current session got past CONNECT (then a lost connection is retried soon)
 
     def _hostport(self):
         host, port = self.address().rsplit(":", 1)
@@ -272,11 +281,13 @@ class LiveClient:
         backoff = 2
         while not self.stop_flag.is_set():
             addr = self.address()
+            self.connected = False
             try:
                 self._session()
-                backoff = 2
             except Exception as exc:
                 self._set("offline", f"MQTT {addr}: {exc.__class__.__name__}: {exc}")
+            if self.connected:                              # it was online: a dropped connection is retried soon
+                backoff = 2
             end = time.time() + backoff                     # wait before retrying - at once if the address changed
             while time.time() < end and not self.stop_flag.is_set() and self.address() == addr:
                 self.stop_flag.wait(0.5)
@@ -293,20 +304,33 @@ class LiveClient:
                 raise ConnectionError("broker refused the connection")
             sub = struct.pack("!H", 1) + _enc_str("/channel/#") + bytes([0])
             sock.sendall(bytes([0x82]) + _enc_len(len(sub)) + sub)            # SUBSCRIBE (read-only)
+            self.connected = True
             self._set("online")
-            sock.settimeout(1.0)
-            last_ping = time.time()
+            sock.settimeout(IDLE_S)
+            last_ping = last_rx = time.time()
             while not self.stop_flag.is_set():
                 if self.address() != addr:                                    # Settings changed the address
                     return
-                if time.time() - last_ping > 20:
-                    sock.sendall(bytes([0xC0, 0]))                            # PINGREQ keep-alive
-                    last_ping = time.time()
+                now = time.time()
+                if now - last_rx > SILENT_S:
+                    raise ConnectionError(f"nothing from the robot's MQTT broker for {SILENT_S:g} s - reconnecting")
+                if now - last_ping > PING_S:
+                    sock.sendall(bytes([0xC0, 0]))                            # PINGREQ keep-alive (the broker answers)
+                    last_ping = now
                 try:
-                    h, d = _read_packet(sock)
+                    first = sock.recv(1)
                 except socket.timeout:
-                    continue
-                if h >> 4 != 3:
+                    continue                                                  # idle: no packet has begun
+                if not first:
+                    raise ConnectionError("broker closed the connection")
+                sock.settimeout(PACKET_S)                                     # a packet has begun: the rest must come
+                try:
+                    h, d = _read_packet(sock, first[0])
+                except socket.timeout as exc:
+                    raise ConnectionError("the robot's MQTT broker stopped in the middle of a message - reconnecting") from exc
+                sock.settimeout(IDLE_S)
+                last_rx = time.time()
+                if h >> 4 != 3:                                               # not a PUBLISH (PINGRESP, SUBACK ...)
                     continue
                 tl = struct.unpack("!H", d[:2])[0]
                 topic = d[2:2 + tl].decode(errors="replace")

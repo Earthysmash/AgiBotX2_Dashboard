@@ -1,181 +1,20 @@
-"""Face greeting: which of the robot's 5 head cameras to rely on, faces in its pictures (YuNetDetector, OpenCV's
-YuNet model on this PC), and when a face should be greeted (Greeter). Nothing here moves the robot or makes it speak:
-the server says the "greet" line when Greeter says so (speech only - no bow yet).
+"""Face greeting: faces in the head-centre camera's pictures (YuNetDetector, OpenCV's YuNet model on this PC), the
+colour of a visitor's top (clothing_colour), and when a face should be greeted (Greeter). Nothing here moves the robot
+or makes it speak: the server says the greeting line - and, if that switch is on, the bow or wave - when Greeter says so.
 
 Not everyone who walks past (the user, 2026-12-16: greeting everyone would wear the robot out): only someone who
 comes close (about 1.8 m, from the face's width and the camera's focal length), looks at the robot (nose between the
 eyes) and stops (1.5 s) - once per person, at most one greeting every 45 s, in greeting hours, never while the robot
-guides, talks or AgiBot's assistant is in a conversation.
+guides, talks or AgiBot's assistant is in a conversation. Only people: a face without skin colour (a robot's face, a
+screen) is never greeted.
 
-Camera choice (CameraRanker): every camera starts from what it is by design (CAMERA_INFO: facing forward, colour,
-depth), times what it shows now - is it sending frames, is the picture too dark, too blurred or grey - times, once a
-detector runs, how many of the faces in view it sees. The choice only moves when another camera is clearly better for
-a while (SWITCH_S), or at once when the chosen one stops sending.
-
-Greeting (Greeter): only a face that looks at the robot, is close (RGB-D depth when there is one, else the face's
-size in the picture) and stays DWELL_S; each person once (faces are followed across frames, nothing is stored); at
-most one greeting every cooldown; only in working hours; never while the robot is busy (a trip, speech).
+The camera is the head-centre one (GREET_CAMERA): it looks straight ahead at eye height; the "Head front (RGB-D)"
+camera looks down at the floor in front of the robot (2026-12-16: nobody was ever seen in it). Each person is greeted
+once: faces are followed across frames and a greeted person's spot is remembered for a while - nothing about a face is
+stored, and no picture is kept.
 """
-import io
 import time
-from collections import deque
 from dataclasses import asdict, dataclass, field
-
-# What each camera of bridge.CAMERAS is, from its topic name. prior: how suitable it is for greeting by design.
-CAMERA_INFO = {
-    "Head front (RGB-D)": {"facing": "floor", "kind": "colour + depth", "prior": 0.2,
-                           "note": "looks down at the floor in front (obstacles for walking): no faces (seen 2026-12-16)"},
-    "Head centre": {"facing": "front", "kind": "colour", "prior": 1.0,
-                    "note": "looks straight ahead at eye height (2688x1944, ~98° wide): visitors' faces"},
-    "Stereo left": {"facing": "front", "kind": "stereo", "prior": 0.5, "note": "made for navigation: may be grey or wide-angle"},
-    "Stereo right": {"facing": "front", "kind": "stereo", "prior": 0.5, "note": "made for navigation: may be grey or wide-angle"},
-    "Head rear": {"facing": "rear", "kind": "colour", "prior": 0.15, "note": "looks behind the robot; visitors come from the front"},
-}
-WINDOW_S = 10.0       # how far back frame rates and face counts look
-STALE_S = 5.0         # a camera with no frame for this long counts as not sending
-SWITCH_S = 10.0       # another camera must be clearly better this long before the choice moves
-SWITCH_MARGIN = 1.25  # "clearly better": this many times the chosen camera's score
-QUALITY_KEEP = 5      # picture measurements averaged over the last few frames
-
-
-def picture_quality(jpeg):
-    """Brightness (0-255), sharpness (edge variance) and colour of one camera frame (Pillow, no numpy)."""
-    from PIL import Image, ImageChops, ImageFilter, ImageStat
-    img = Image.open(io.BytesIO(jpeg))
-    w, h = img.size
-    img = img.convert("RGB")
-    img.thumbnail((320, 320))
-    grey = img.convert("L")
-    r, g, b = img.split()
-    tint = (ImageStat.Stat(ImageChops.difference(r, g)).mean[0] + ImageStat.Stat(ImageChops.difference(g, b)).mean[0]) / 2
-    return {"width": w, "height": h, "brightness": round(ImageStat.Stat(grey).mean[0], 1),
-            "sharpness": round(ImageStat.Stat(grey.filter(ImageFilter.FIND_EDGES)).var[0], 1), "colour": tint > 2.0}
-
-
-def quality_factor(q):
-    """0..1 from picture_quality: usable brightness, sharp enough, colour, enough pixels."""
-    if not q:
-        return 0.0
-    b = q["brightness"]
-    bright = 1.0 if 60 <= b <= 190 else max(0.0, (b - 20) / 40) if b < 60 else max(0.0, (240 - b) / 50)
-    sharp = q["sharpness"] / (q["sharpness"] + 150.0)
-    colour = 1.0 if q["colour"] else 0.6
-    res = min(1.0, (q["width"] * q["height"] / (640 * 480)) ** 0.5)
-    return round(bright * (0.3 + 0.7 * sharp) * colour * res, 3)
-
-
-@dataclass
-class _Cam:
-    frames: deque = field(default_factory=deque)        # arrival times
-    quality: deque = field(default_factory=deque)       # picture_quality of the last frames
-    faces: deque = field(default_factory=deque)         # (time, faces seen in that frame) once a detector runs
-    last_frame: float = 0.0
-    error: str = ""
-
-
-class CameraRanker:
-    def __init__(self, info=CAMERA_INFO):
-        self.info = info
-        self.cams = {name: _Cam() for name in info}
-        self.chosen, self._challenger, self._since = None, None, 0.0
-
-    def add_frame(self, name, jpeg, t):
-        """A new frame from a camera (the console keeps about one a second per camera)."""
-        c = self.cams.get(name)
-        if c is None or t <= c.last_frame:
-            return
-        c.last_frame = t
-        c.frames.append(t)
-        try:
-            c.quality.append(picture_quality(jpeg))
-            c.error = ""
-        except Exception as exc:  # noqa: BLE001 - a frame that can't be read counts against the camera
-            c.error = f"{exc.__class__.__name__}"
-        while len(c.quality) > QUALITY_KEEP:
-            c.quality.popleft()
-
-    def add_faces(self, name, count, t):
-        """What the face detector found in a frame of that camera (number of faces)."""
-        if name in self.cams:
-            self.cams[name].faces.append((t, int(count)))
-
-    def _trim(self, now):
-        for c in self.cams.values():
-            while c.frames and c.frames[0] < now - WINDOW_S:
-                c.frames.popleft()
-            while c.faces and c.faces[0][0] < now - WINDOW_S:
-                c.faces.popleft()
-
-    def ranking(self, now=None):
-        """Every camera with its score and why, best first."""
-        now = time.time() if now is None else now
-        self._trim(now)
-        seen = {n: sum(k for _, k in c.faces) for n, c in self.cams.items()}
-        most = max(seen.values(), default=0)
-        sharpest = max((q["sharpness"] for c in self.cams.values() if c.last_frame and now - c.last_frame <= STALE_S
-                        for q in [_mean_quality(c.quality)] if q), default=0.0)
-        rows = []
-        for name, c in self.cams.items():
-            fps = len(c.frames) / WINDOW_S
-            sending = 0.0 if not c.last_frame or now - c.last_frame > STALE_S else min(1.0, fps / 0.5)
-            q = _mean_quality(c.quality)
-            quality = quality_factor(q) if sending else 0.0
-            faces = 1.0 if most == 0 else 0.5 + 0.5 * seen[name] / most    # matters only while faces are around
-            prior = self.info[name]["prior"]
-            score = round(prior * sending * quality * faces, 3)
-            rows.append({"camera": name, **self.info[name], "score": score, "sending": round(sending, 2),
-                         "fps": round(fps, 2), "quality": quality, "faces_seen": seen[name], "picture": q,
-                         "error": c.error, "why": _why(sending, q, c, sharpest)})
-        rows.sort(key=lambda r: -r["score"])
-        return rows
-
-    def choose(self, now=None):
-        """The camera to rely on (None when no camera sends a usable picture), moving only when clearly better."""
-        now = time.time() if now is None else now
-        rows = self.ranking(now)
-        by = {r["camera"]: r["score"] for r in rows}
-        best = rows[0]["camera"] if rows and rows[0]["score"] > 0.05 else None
-        if self.chosen is None or by.get(self.chosen, 0.0) <= 0.05:
-            self.chosen, self._challenger = best, None                  # nothing chosen, or it stopped: take the best now
-        elif best and best != self.chosen and by[best] >= by[self.chosen] * SWITCH_MARGIN:
-            if self._challenger != best:
-                self._challenger, self._since = best, now
-            elif now - self._since >= SWITCH_S:
-                self.chosen, self._challenger = best, None
-        else:
-            self._challenger = None
-        return self.chosen
-
-
-def _mean_quality(qs):
-    if not qs:
-        return None
-    last = qs[-1]
-    return {"width": last["width"], "height": last["height"], "colour": last["colour"],
-            "brightness": round(sum(q["brightness"] for q in qs) / len(qs), 1),
-            "sharpness": round(sum(q["sharpness"] for q in qs) / len(qs), 1)}
-
-
-def _why(sending, q, c, sharpest):
-    if not c.last_frame:
-        return "no frames yet"
-    if not sending:
-        return "stopped sending"
-    if c.error and not q:
-        return f"frames unreadable ({c.error})"
-    notes = []
-    if q["brightness"] < 60:
-        notes.append("too dark")
-    elif q["brightness"] > 190:
-        notes.append("too bright")
-    if q["sharpness"] < 0.4 * sharpest:          # the cameras see much the same scene: compare with the sharpest
-        notes.append("blurred")
-    if not q["colour"]:
-        notes.append("grey")
-    if q["width"] * q["height"] < 640 * 480:
-        notes.append(f"small picture {q['width']}x{q['height']}")
-    return ", ".join(notes) or "good picture"
-
 
 # ------------------------------------------------------------------------------------------------ greeting rules
 @dataclass
@@ -186,6 +25,7 @@ class Face:
     score: float = 1.0
     yaw: float = 0.0                # nose off the middle of the eyes, in eye distances: 0 = straight at the robot
     colour: str | None = None       # their top's colour in Thai (clothing_colour), when it is clear
+    skin: float | None = None       # share of the face's middle with a skin colour (skin_share); None = not measured
 
 
 @dataclass
@@ -197,15 +37,8 @@ class GreetRules:
     lost_s: float = 3.0             # a face not seen this long is gone (a head turned away, a missed frame: not yet)
     remember_s: float = 90.0        # a greeted person's spot: a face showing up there again this soon is the same person
     frontal_max: float = 0.25       # |yaw| up to this counts as looking at the robot
+    min_skin: float = 0.15          # a face with less skin colour than this isn't a person: a robot's face, a screen
     hours: tuple = ("07:00", "20:00")
-
-
-class FaceDetector:
-    """No detector: no faces."""
-    name = "none"
-
-    def detect(self, jpeg):
-        return []
 
 
 GREET_CAMERA = "Head centre"       # the "front RGB-D" camera looks at the floor (2026-12-16: nobody was ever seen)
@@ -261,16 +94,38 @@ def clothing_colour(img, face):
     return colour_name(*(float(c) for c in centres[k]))
 
 
-class YuNetDetector(FaceDetector):
+def skin_share(img, face):
+    """How much of the middle of a face box (img: BGR picture, face: (x, y, w, h) in its pixels) has a skin colour,
+    0..1, or None for a box too small to tell. YCrCb ranges that hold for light and dark skin alike; a robot's face -
+    white or grey plastic, a dark visor, a screen with LED eyes - has next to none (robot test 2026-12-16: the greeting
+    greeted a robot)."""
+    import cv2
+    import numpy as np
+    x, y, w, h = (int(round(v)) for v in face)
+    H, W = img.shape[:2]
+    x0, x1 = max(0, x + w // 5), min(W, x + w - w // 5)          # the middle: eyes, nose, cheeks - not hair or background
+    y0, y1 = max(0, y + h // 5), min(H, y + h - h // 6)
+    if x1 - x0 < 6 or y1 - y0 < 6:
+        return None
+    ycc = cv2.cvtColor(img[y0:y1, x0:x1], cv2.COLOR_BGR2YCrCb).astype(np.int16)
+    lum, cr, cb = ycc[..., 0], ycc[..., 1], ycc[..., 2]
+    return round(float(((lum > 40) & (cr >= 133) & (cr <= 180) & (cb >= 77) & (cb <= 135)).mean()), 3)
+
+
+class YuNetDetector:
     """OpenCV's YuNet face detector (face_detection_yunet_2023mar.onnx, Apache 2.0, from OpenCV's model zoo) on a
     960-wide copy of the frame (a big JPEG is decoded at half size, which is quick): a face 1.8 m away is still ~35 px
-    wide. Each face: its box, the distance from its width and the camera's focal length, and whether it looks at the
-    robot."""
+    wide. Each face: its box, the distance from its width and the camera's focal length, whether it looks at the
+    robot, how much skin colour it shows (a robot's face shows none) and, when close, the colour of the top below it."""
     name = "YuNet (OpenCV)"
 
     def __init__(self, model_path, fx=GREET_FX, native_width=GREET_NATIVE_W, score=0.75, width=960, frontal_max=0.25):
         import cv2
         self.cv2, self.fx, self.native_width, self.width, self.frontal_max, self.size = cv2, fx, native_width, width, frontal_max, None
+        try:                                # OpenCV 5 warns on every start that its new engine ignores the target: noise
+            cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_ERROR)
+        except AttributeError:
+            pass
         self.net = cv2.FaceDetectorYN.create(str(model_path), "", (320, 320), score, 0.3, 20)
 
     def detect(self, jpeg):
@@ -292,6 +147,7 @@ class YuNetDetector(FaceDetector):
         _, faces = self.net.detect(img)
         out = [self.face(f, w, h) for f in (faces if faces is not None else [])]
         for f, row in zip(out, faces if faces is not None else []):
+            f.skin = skin_share(img, row[:4])
             if f.distance_m is not None and f.distance_m <= 3.0:
                 f.colour = clothing_colour(img, row[:4])
         return out
@@ -333,6 +189,8 @@ class Greeter:
         r = self.rules
         self.tracks = [t for t in self.tracks if now - t.last <= r.lost_s]
         self.spots = {k: v for k, v in self.spots.items() if now - v[1] <= r.remember_s}
+        not_people = [f for f in faces if f.skin is not None and f.skin < r.min_skin]   # a robot's face, a screen
+        faces = [f for f in faces if f not in not_people]
         for f in faces:
             free = [t for t in self.tracks if t.last != now]
             t = max(free, key=lambda t: _iou(t.box, f.box) + (0.5 if _near(t.box, f.box, 1.0) else 0.0), default=None)
@@ -372,6 +230,8 @@ class Greeter:
             decision["reason"] = "someone close - waiting to see they stay"
         elif any(t.greeted for t in self.tracks):
             decision["reason"] = "already greeted the people in view"
+        elif not_people:
+            decision["reason"] = "a face in view isn't a person (no skin colour: a robot or a screen) - not greeted"
         seen = [t for t in self.tracks if t.last == now]
         decision["people"] = len(seen)
         near = min((t for t in seen if t.distance is not None), key=lambda t: t.distance, default=None)

@@ -110,11 +110,13 @@ export function useRelocAssist(active: boolean) {
     setBusy("");
   };
 
+  // the dots are drawn from where the robot was when the sweep came (one a second: a walking, turning robot's sweep
+  // drawn at its newest pose showed "obstacles" in open space - robot test 2026-12-16); the arrow at its newest pose
   const overlay = scan?.points.length
     ? manual
       ? { ...manual, points: scan.points, manual: true }
       : scan.slam
-        ? { x: scan.slam.x, y: scan.slam.y, yaw: scan.slam.yaw, points: scan.points }
+        ? { x: scan.slam.x, y: scan.slam.y, yaw: scan.slam.yaw, points: scan.points, from: scan.scan_pose ?? undefined }
         : null
     : null;
 

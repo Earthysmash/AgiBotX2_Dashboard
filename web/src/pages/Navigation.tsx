@@ -16,6 +16,7 @@ const wallLength = (pts: [number, number][]) => pts.slice(1).reduce((s, p, i) =>
 const JOB_TONE: Record<string, Tone> = {
   planning: "primary", running: "primary", paused: "warning", dwell: "info", done: "success", failed: "error", cancelled: "light",
 };
+const NO_LEG = "Pause works while the robot walks a leg - not while the console plans the route or waits at a stop. Stop always works.";
 
 function HeadingArrow({ yaw }: { yaw: number }) {
   return (
@@ -28,7 +29,7 @@ function HeadingArrow({ yaw }: { yaw: number }) {
 }
 
 export function Navigation() {
-  const { state, confirm, run, notify, refresh } = useApp();
+  const { state, offline, confirm, run, notify, refresh } = useApp();
   const working = state?.working.id ?? state?.last_working ?? null;
   const [bump, setBump] = useState(0);
   const rooms = useRooms(working, bump);
@@ -80,6 +81,9 @@ export function Navigation() {
 
   const job = state.job;
   const active = job && !job.ended ? job : null;
+  // Pause / Resume act on the leg the robot was given; while the console plans a leg or waits at a stop there is none
+  const tripActive = !!state.trip && !state.trip.ended;
+  const canGo = state.ready && !offline;
   const pose = state.pose;
   const reload = () => setBump((b) => b + 1);
 
@@ -218,11 +222,11 @@ export function Navigation() {
               {active && (
                 <div className="mt-5 flex flex-wrap gap-3">
                   {active.state !== "paused" ? (
-                    <Button variant="outline" size="sm" onClick={() => run("nav-pause")}>
+                    <Button variant="outline" size="sm" onClick={() => run("nav-pause")} disabled={!tripActive} title={tripActive ? undefined : NO_LEG}>
                       <Pause className="h-4 w-4" /> Pause
                     </Button>
                   ) : (
-                    <Button variant="outline" size="sm" onClick={() => run("nav-resume")}>
+                    <Button variant="outline" size="sm" onClick={() => run("nav-resume")} disabled={!tripActive} title={tripActive ? undefined : NO_LEG}>
                       <Play className="h-4 w-4" /> Resume
                     </Button>
                   )}
@@ -257,7 +261,7 @@ export function Navigation() {
                       <p className="text-sm font-medium text-gray-800 dark:text-white/90">{r.name}</p>
                       <p className="truncate text-theme-xs text-gray-500 dark:text-gray-400">{r.stops.map((s) => s.waypoint).join(" → ")}</p>
                     </div>
-                    <Button size="sm" onClick={() => startTour(r)} disabled={!state.ready}>
+                    <Button size="sm" onClick={() => startTour(r)} disabled={!canGo}>
                       <Play className="h-4 w-4" />
                     </Button>
                     <IconButton title="Edit tour" onClick={() => setTour({ old: r.name, name: r.name, stops: r.stops.map((s) => ({ ...s })) })}>
@@ -448,7 +452,7 @@ export function Navigation() {
                             <IconButton title="Preview the route" onClick={() => showRoute(room)}>
                               <RouteIcon className="h-4 w-4" />
                             </IconButton>
-                            <Button size="sm" onClick={() => guide(room)} disabled={!state.ready}>
+                            <Button size="sm" onClick={() => guide(room)} disabled={!canGo}>
                               <Footprints className="h-4 w-4" /> Go
                             </Button>
                             <IconButton title="Edit position and heading" onClick={() => setEdit(room)}>

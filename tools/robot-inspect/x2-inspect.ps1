@@ -1,14 +1,18 @@
-param([string]$Target = 'agi@10.0.1.40', [string]$Stage = '', [string]$OutDir = '')
+param([string]$Target = 'agi@10.0.1.41', [string]$Stage = '10', [string]$OutDir = '')
 # Runs inspect<Stage>.sh (READ-ONLY) on the robot over SSH. You type the password; output is saved locally.
-# Output goes to .\output\ (git-ignored: it contains the robot's internal network details).
+# Output goes to .\output\ (git-ignored: it contains the robot's internal network details and serial number).
+# Run it from the project folder; PowerShell blocks .ps1 files by default, so allow this one run:
+#   powershell -ExecutionPolicy Bypass -File tools\robot-inspect\x2-inspect.ps1 -Target agi@10.0.1.41 -Stage 10
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$script = Join-Path $here "inspect$Stage.sh"
+if (-not (Test-Path $script)) {
+    $stages = (Get-ChildItem $here -Filter 'inspect*.sh' | ForEach-Object { $_.BaseName -replace '^inspect', '' }) -join ', '
+    Write-Host "There is no inspect$Stage.sh here. Stages: $stages" -ForegroundColor Yellow
+    exit 1
+}
 if (-not $OutDir) { $OutDir = Join-Path $here 'output' }
 New-Item -ItemType Directory -Force $OutDir | Out-Null
-$sh = [IO.File]::ReadAllText("$here\inspect$Stage.sh") -replace "`r`n", "`n"
-if (Test-Path "$here\probe$Stage.py") {
-    $py = [IO.File]::ReadAllText("$here\probe$Stage.py") -replace "`r`n", "`n"
-    $sh = $sh.Replace('__PYB64__', [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($py)))
-}
+$sh = [IO.File]::ReadAllText($script) -replace "`r`n", "`n"
 $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($sh))
 $out = Join-Path $OutDir ("output$Stage-" + ($Target -replace '[^\w.]', '_') + ".txt")
 Write-Host "READ-ONLY inspection$Stage of $Target - type the robot password when asked." -ForegroundColor Cyan

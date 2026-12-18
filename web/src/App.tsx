@@ -81,7 +81,7 @@ export default function App() {
           {offline && (
             <Alert variant="error" title="The console server is not answering" className="mb-6">
               <span className="flex items-center gap-2">
-                <WifiOff className="h-4 w-4" /> Start it again with Start-AgiBot-Console.bat, then reload this page.
+                <WifiOff className="h-4 w-4" /> Start it again with Start-AgiBot-Console.bat - this page reconnects by itself. Until then it shows the last values it received.
               </span>
             </Alert>
           )}

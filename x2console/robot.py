@@ -1,7 +1,8 @@
 """Shared robot model: one background poller for every open browser tab.
 
-Reads only (navigation state, working map, map list, localization). Commands are sent by the UI,
-always after the operator confirms. Also tracks the active guided trip and relocalization.
+The poller only reads (navigation state, working map, map list, localization). Commands come from elsewhere: from
+the UI after the operator confirms a dialog, a trip by voice only after the robot asked "which room - is that right?"
+and heard a yes, and STOP at once. Also tracks the active guided trip and relocalization.
 """
 import asyncio
 import time
@@ -11,18 +12,21 @@ from .aimdk import RpcError
 from .live import MAIN_STATES, SLAM_STATES
 
 RELOC_TIMEOUT_S = 60          # after a minute without success the console offers aligning the LiDAR by hand
-SCAN_MATCH_ON = 0.6           # >= 60 % of the scan on walls at the robot's own pose = it knows where it is
-SCAN_MATCH_MIN_POINTS = 40
+SCAN_MATCH_MIN_POINTS = 40    # fewer LiDAR points than this: no fit is judged
 SCAN_FIT_CONFIRM = 0.5        # LiDAR fit at the SLAM pose that confirms a SLAM the console did not see relocalize
-SCAN_FIT_BAD = 0.35           # below this the SLAM pose is wrong, whatever the robot says
+SCAN_FIT_BAD = 0.35           # below this the SLAM pose is wrong, whatever the robot says...
+SCAN_FIT_BAD_TIMES = 2        # ...on this many checks in a row (one bad reading near a dock or a crowd refused a trip
+                              # that worked 13 s later - robot test 2026-12-16)
 LOC_STATE_MAX_AGE = 30.0      # seconds a reading of the robot SLAM's state stays valid
+TRIP_DONE_S = 3.0             # a trip's task reported SUCCESS / FAILED ends the trip once it is older than this
+TRIP_IDLE_S = 8.0             # IDLE only once older than this: the goal may still be on its way (navigator.py)
 NAV_READY_MODES = ("STAND_DEFAULT", "LOCOMOTION_DEFAULT")   # X2 navigation prerequisite (X2 docs)
 
 
 class Robot:
     def __init__(self, cfg, api, live_state, bridge_state, rooms, store=None):
         self.cfg, self.api, self.live, self.bridge, self.rooms = cfg, api, live_state, bridge_state, rooms
-        self.api_ok, self.api_error, self.api_at = None, "", 0.0
+        self.api_ok, self.api_error = None, ""
         self.maps, self.working, self.loc_running = [], None, None
         self.loc_running_at = 0.0     # when loc_running (the robot SLAM's localization state) was read
         self.slam_confirmed = None    # map the robot's SLAM relocalized on (seen by the console) and kept localizing since
@@ -39,6 +43,7 @@ class Robot:
         self.fields = {}              # map_id -> scanmatch.MapField (distance to walls, for LiDAR matching)
         self.scan_match = None        # {"on", "score", "points", "at", "map_id"}: LiDAR at the robot's own pose vs map
         self._match_ok = 0            # consecutive good matches while relocalizing
+        self.bad_fits = 0             # consecutive LiDAR fits below SCAN_FIT_BAD
         self._nav_err = self._map_err = ""  # last error of the navigation and the map service ("" = fine)
 
     # ------------------------------------------------------------ derived
@@ -93,7 +98,7 @@ class Robot:
                 out |= {"id": flag_id, "name": name, "how": "robot",
                         "text": f"Robot is not localized on the working map (it reports {name}) - Relocalize (Mapping tab)"}
             return out
-        if fit is not None and fit < SCAN_FIT_BAD:
+        if fit is not None and fit < SCAN_FIT_BAD and self.bad_fits >= SCAN_FIT_BAD_TIMES:
             out["text"] = (f"Robot's SLAM is running, but its LiDAR doesn't fit the working map ({round(fit * 100)} % on walls)"
                            " - Relocalize (Mapping tab)")
         elif self.slam_confirmed == w or (fit is not None and fit >= SCAN_FIT_CONFIRM):
@@ -212,7 +217,10 @@ class Robot:
                 self.nav_task, self.nav_state = await asyncio.to_thread(self.api.navigation_state, task_id)
                 self._nav_err = ""
             except Exception as exc:  # never let the poller die
-                self._nav_err = str(exc) if isinstance(exc, RpcError) else f"{exc.__class__.__name__}: {exc}"
+                fresh = task_id != "0" and time.time() - self.trip["started"] < TRIP_IDLE_S
+                if not (isinstance(exc, RpcError) and exc.robot_code and fresh):
+                    self._nav_err = str(exc) if isinstance(exc, RpcError) else f"{exc.__class__.__name__}: {exc}"
+                # else: the robot answered but doesn't know the task yet - its goal is still on its way (navigator.py)
         if tick % 5 == 0 or (not self.maps and not self._map_err):
             try:
                 self.working = await asyncio.to_thread(self.api.working_map)
@@ -231,8 +239,6 @@ class Robot:
             await self.read_loc_running()
         err = self._map_err or self._nav_err
         self.api_ok, self.api_error = not err, err
-        if not err:
-            self.api_at = time.time()
 
     async def poll_forever(self):
         tick = 0
@@ -263,12 +269,17 @@ class Robot:
                      "started": time.time(), "state": "STARTING", "ended": None}
 
     def _update_trip(self):
+        """Follow the trip's task by the robot's reports. The navigator starts the trip BEFORE it sends the goal (so
+        STOP and Pause can name the task at once) and the X2 holds that request up to NAV_SEND_TIMEOUT (3 s): until
+        TRIP_IDLE_S the robot may simply not have the task yet, so only an older IDLE ends the trip."""
         t = self.trip
         if not t or t.get("ended"):
             return
         if self.nav_task == t["task_id"]:
             t["state"] = self.nav_state
-            if self.nav_state in ("SUCCESS", "FAILED", "IDLE") and time.time() - t["started"] > 3:
+            age = time.time() - t["started"]
+            done = self.nav_state in ("SUCCESS", "FAILED") and age > TRIP_DONE_S
+            if done or (self.nav_state == "IDLE" and age > TRIP_IDLE_S):
                 t["ended"] = time.time()
 
     # ------------------------------------------------------ relocalization
@@ -288,9 +299,15 @@ class Robot:
         p = self.bridge.slam_pose
         return p if p and time.time() - p["at"] < max_age else None
 
+    def scan_pose(self):
+        """The robot's SLAM pose when the latest LiDAR sweep arrived (its points belong there, not at the newest pose
+        of a robot that has walked or turned since), or None."""
+        s = self.bridge.scan2d
+        return s[2] if s and len(s) > 2 else None
+
     async def check_scan_match(self):
         """Place the latest LiDAR scan at the robot's own pose estimate and measure how much of it lies on walls."""
-        scan, sp = self.fresh_scan(), self.fresh_slam()
+        scan, sp = self.fresh_scan(), self.scan_pose() or self.fresh_slam()
         if not (scan and sp and self.working):
             self.scan_match = None
             return
@@ -298,11 +315,7 @@ class Robot:
         score, on = field.score(scan, sp["x"], sp["y"], sp["yaw"])
         self.scan_match = {"on": round(on, 3), "score": round(score, 3), "points": len(scan), "at": time.time(),
                            "map_id": self.working}
-
-    def scan_localized(self):
-        m = self.scan_match
-        return bool(m and m["map_id"] == self.working and time.time() - m["at"] < 6
-                    and m["points"] >= SCAN_MATCH_MIN_POINTS and m["on"] >= SCAN_MATCH_ON)
+        self.bad_fits = self.bad_fits + 1 if on < SCAN_FIT_BAD else 0
 
     async def read_loc_running(self):
         """The robot SLAM's own localization state (SLAMGetCurrentLocalizationState isRunning); None if unknown."""

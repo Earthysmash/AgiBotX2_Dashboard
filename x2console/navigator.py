@@ -6,6 +6,11 @@ waits until the robot reports SUCCESS before sending the next. The robot keeps d
 avoidance and it always knows its true position, so a stale start estimate only makes the route less direct.
 
 Stop / pause / resume act on the robot task and on the job. Any failure ends the job and leaves the robot standing.
+The console names each task before its goal goes out (the X2 never answers PlanningNaviToPose2D, so the request only
+ends at its timeout): STOP and Pause act on the right task from the moment the goal is sent, and a STOP or Pause that
+reached the robot before the goal itself is sent again once the request is over. The task's state is read only after
+that (the robot reports FAILED for a task it is still starting).
+A trip keeps the working map it started on (the server refuses map and relocalization commands while one runs).
 
 When the robot can't get through - its planner refuses the goal, it stands still for STUCK_S while its task is
 running, or a leg times out - the console makes sure the robot's task is stopped (ActionCancel when the robot may
@@ -23,7 +28,7 @@ import math
 import time
 
 from . import errors, planner
-from .aimdk import RpcError
+from .aimdk import NAV_SEND_TIMEOUT, RpcError, new_task_id
 
 POLL_S = 0.5
 NAV_TIMEOUT_S = 240          # one via-point leg; the robot walks about 0.5 m/s
@@ -116,12 +121,13 @@ class Navigator:
                 self._grids.pop(next(iter(self._grids)))
         return self._grids[key]
 
-    async def plan_to(self, stop, start=None):
-        """Plan from the robot's estimated pose (or `start`) to a stop. Raises PlanError."""
+    async def plan_to(self, stop, start=None, map_id=None):
+        """Plan from the robot's estimated pose (or `start`) to a stop on `map_id` (default: the working map).
+        Raises PlanError."""
         start = start or self.robot.pose_estimate()
         if not start:
             raise planner.PlanError("Robot position unknown - set it on the map (Navigation page)")
-        g = await self.grid(self.robot.working)
+        g = await self.grid(map_id or self.robot.working)
         res = await asyncio.to_thread(planner.plan, g, (start["x"], start["y"], start["yaw"]),
                                       (stop["x"], stop["y"], stop.get("yaw", 0.0)), self.cfg.get("plan_via_max_m", 10.0))
         res["start"] = start
@@ -137,29 +143,30 @@ class Navigator:
             res["warning"] = " ".join(warnings)
         return res
 
-    async def check_way(self, stop, start=None):
-        """Does the map have a way from the robot to the stop that the robot fits through?
-        -> {"narrow": gap or None, "closed": bool, "warning": text or None}; None if the robot position or map is unknown.
-        Sends nothing to the robot."""
+    async def check_way(self, stop, start=None, map_id=None):
+        """Does the map (`map_id`, default the working map) have a way from the robot to the stop that the robot fits
+        through? -> {"narrow": gap or None, "closed": bool, "warning": text or None}; None if the robot position or map
+        is unknown. Sends nothing to the robot."""
         start = start or self.robot.pose_estimate()
-        if not start or not self.robot.working:
+        map_id = map_id or self.robot.working
+        if not start or not map_id:
             return None
         a, b = (start["x"], start["y"], start["yaw"]), (stop["x"], stop["y"], stop.get("yaw", 0.0))
         try:
             try:
-                await asyncio.to_thread(planner.plan, await self.grid(self.robot.working, ROBOT_CLEAR_M), a, b, 50.0)
+                await asyncio.to_thread(planner.plan, await self.grid(map_id, ROBOT_CLEAR_M), a, b, 50.0)
                 return {"narrow": None, "closed": False, "warning": None}           # a way the robot fits exists
             except planner.PlanError as exc:
                 if not str(exc).startswith("No route"):
                     return None                                                     # start/goal problem: said elsewhere
             try:
-                res = await asyncio.to_thread(planner.plan, await self.grid(self.robot.working, MIN_CLEARANCE_M), a, b, 50.0)
+                res = await asyncio.to_thread(planner.plan, await self.grid(map_id, MIN_CLEARANCE_M), a, b, 50.0)
             except planner.PlanError as exc:
                 if not str(exc).startswith("No route"):
                     return None
-                if self.wall_list(self.robot.working):          # closed by the map, or only by the virtual walls?
+                if self.wall_list(map_id):                       # closed by the map, or only by the virtual walls?
                     try:
-                        await asyncio.to_thread(planner.plan, await self.grid(self.robot.working, MIN_CLEARANCE_M, walls=False),
+                        await asyncio.to_thread(planner.plan, await self.grid(map_id, MIN_CLEARANCE_M, walls=False),
                                                 a, b, 50.0)
                         return {"narrow": None, "closed": True, "walled": True, "warning": WALLED.format(name=stop["name"])}
                     except planner.PlanError:
@@ -187,30 +194,35 @@ class Navigator:
     def start(self, kind, name, stops):
         if self.busy():
             raise RpcError("A trip is already running - stop it first")
+        if not self.robot.working:
+            raise RpcError("No working map - set one first")
         self.job = {"kind": kind, "name": name, "stops": stops, "stop_i": 0, "via_i": 0, "leg": None,
                     "state": "planning", "message": "", "started": time.time(), "ended": None, "task_id": None,
                     "paused": False, "cancel": False, "mode": self.cfg.get("planner", "console"), "blocked_at": None,
-                    "wall_hit": None, "reached": -1}       # reached: index of the last stop arrived at (trip speech)
+                    "wall_hit": None, "reached": -1,       # reached: index of the last stop arrived at (trip speech)
+                    "map_id": str(self.robot.working)}     # every goal of this trip goes to the map it started on
         self._task = asyncio.create_task(self._run(self.job))
         return self.job
 
-    def cancel(self, reason="Stopped by the operator"):
+    def cancel(self, reason="Stopped by the operator", end_trip=True):
+        """Stop the job (no more goals). end_trip=False: keep following the robot's task (robot.trip) until the robot
+        has taken the ActionCancel - the server's STOP ends it then, so a STOP that didn't get through can be repeated."""
         if self.busy():
             self.job["cancel"] = True
-            self._finish(self.job, "cancelled", reason)
+            self._finish(self.job, "cancelled", reason, end_trip=end_trip)
 
     def set_paused(self, paused):
         if self.busy():
             self.job["paused"] = paused
             self.job["state"] = "paused" if paused else "running"
 
-    def _finish(self, job, state, message, reason="", hint=""):
+    def _finish(self, job, state, message, reason="", hint="", end_trip=True):
         if job.get("ended"):
             return
         job["state"], job["message"], job["ended"] = state, message, time.time()
         job["reason"], job["hint"] = reason, hint
         t = self.robot.trip
-        if t and not t.get("ended"):
+        if end_trip and t and not t.get("ended"):
             t["ended"], t["state"] = time.time(), {"done": "SUCCESS", "cancelled": "CANCELLED"}.get(state, "FAILED")
 
     def wall_hit(self, walls, since):
@@ -236,12 +248,14 @@ class Navigator:
                     return {"name": name, "x": round(q[0], 2), "y": round(q[1], 2), "how": "position"}
         return None
 
-    async def _wait(self, job, task_id):
+    async def _wait(self, job, task_id, since=None):
         """Wait for the robot to finish one navigation task:
-        'SUCCESS', 'FAILED', 'DROPPED', 'TIMEOUT', 'STUCK', 'WALL' or 'cancelled'."""
-        t0, idle_since = time.time(), None
+        'SUCCESS', 'FAILED', 'DROPPED', 'TIMEOUT', 'STUCK', 'WALL' or 'cancelled'.
+        since: when its goal went out (the robot's routes and the timeout count from then)."""
+        t0 = since = time.time() if since is None else since
+        idle_since = None
         still, still_since = None, time.time()          # where the robot last moved from, and since when
-        walls = self.wall_list(self.robot.working)
+        walls = self.wall_list(job.get("map_id") or self.robot.working)
         while True:
             if job["cancel"]:
                 return "cancelled"
@@ -249,12 +263,12 @@ class Navigator:
                 self.robot.bridge.paths_wanted_until = time.time() + 5     # the bridge follows the robot's route topics
             await asyncio.sleep(POLL_S)
             now = time.time()
-            hit = self.wall_hit(walls, since=t0) if walls else None
+            hit = self.wall_hit(walls, since=since) if walls else None
             if hit:
                 job["wall_hit"] = hit
                 return "WALL"
             try:
-                tid, st = await asyncio.to_thread(self.api.navigation_state, task_id)
+                _, st = await asyncio.to_thread(self.api.navigation_state, task_id)
             except RpcError:
                 st = None                                   # keep waiting; STOP still works
             if st == "SUCCESS":
@@ -291,7 +305,7 @@ class Navigator:
                 stopped = True
             except Exception:  # noqa: BLE001 - say so below, never leave the job hanging
                 stopped = False
-        way = await self.check_way(stop) if result not in ("DROPPED", "WALL") else None
+        way = await self.check_way(stop, map_id=job.get("map_id")) if result not in ("DROPPED", "WALL") else None
         self.robot.forget_pose("navigation did not finish")
         where = f"via-point {j + 1} on the way to {stop['name']}" if j < len(leg["via"]) - 1 else stop["name"]
         reason, hint = fail_reason(result), GENERIC_HINT
@@ -319,20 +333,21 @@ class Navigator:
 
     async def _run(self, job):
         robot, api = self.robot, self.api
+        map_id = job["map_id"]
         try:
             n = len(job["stops"])
             for i, stop in enumerate(job["stops"]):
                 job["stop_i"], job["via_i"], job["state"] = i, 0, "planning"
                 if job["mode"] == "console":
                     try:
-                        leg = await self.plan_to(stop)
+                        leg = await self.plan_to(stop, map_id=map_id)
                     except planner.PlanError as exc:
                         if robot.pose_estimate():
                             raise
                         leg = {"path": [], "via": [(stop["x"], stop["y"], stop.get("yaw", 0.0))], "length": None,
                                "note": f"{exc} - sent straight to the robot's planner"}
                 else:
-                    way = await self.check_way(stop) if self.wall_list(robot.working) else None
+                    way = await self.check_way(stop, map_id=map_id) if self.wall_list(map_id) else None
                     if way and way.get("walled"):                # the robot would plan straight through a virtual wall
                         self._finish(job, "failed", f"Can't go to {stop['name']}: it is behind a virtual wall - nothing was "
                                      "sent to the robot.", way["warning"], WALL_HINT)
@@ -343,14 +358,33 @@ class Navigator:
                     if job["cancel"]:
                         return
                     job["via_i"], job["state"] = j, "paused" if job["paused"] else "running"
-                    tid = await asyncio.to_thread(api.navigate_to, robot.working, x, y, yaw, confirmed=True)
+                    tid = str(new_task_id())                # named first: STOP and Pause can act while it goes out
                     job["task_id"] = tid
-                    if job["cancel"]:                       # STOP arrived while this goal was being sent
-                        await asyncio.to_thread(api.navigation_action, "ActionCancel", tid, confirmed=True)
-                        return
                     robot.start_trip({"name": stop["name"], "x": stop["x"], "y": stop["y"]}, tid)
-                    result = await self._wait(job, tid)
-                    if result == "cancelled":
+                    sent_at = time.time()
+                    if self.wall_list(map_id) and hasattr(robot.bridge, "paths_wanted_until"):
+                        robot.bridge.paths_wanted_until = sent_at + NAV_SEND_TIMEOUT + 5   # its first route counts too
+                    # The X2 starts the task at once but lets this request run to its timeout (~3 s). Its task state
+                    # is asked only after that: asked sooner, it answered FAILED for a task it was just starting, and
+                    # the console gave up on a robot that was walking (robot test 2026-12-16 19:57).
+                    got = await asyncio.to_thread(api.navigate_to, map_id, x, y, yaw, confirmed=True, task_id=tid)
+                    if str(got or "") not in ("", "0", tid):   # the robot named the task itself: follow that one
+                        tid = job["task_id"] = str(got)
+                        if robot.trip and not robot.trip.get("ended"):
+                            robot.trip["task_id"] = tid
+                    if job["cancel"]:                       # STOP came while the goal was on its way: the server's
+                        try:                                # cancel may have reached the robot before the goal did
+                            await asyncio.to_thread(api.navigation_action, "ActionCancel", tid, confirmed=True)
+                        except Exception:  # noqa: BLE001 - the first cancel stands; STOP still works
+                            pass
+                        return
+                    if job["paused"]:                       # likewise a Pause
+                        try:
+                            await asyncio.to_thread(api.navigation_action, "ActionPause", tid, confirmed=True)
+                        except Exception:  # noqa: BLE001 - the operator still has STOP
+                            pass
+                    result = await self._wait(job, tid, since=sent_at)
+                    if result == "cancelled" or job["cancel"]:
                         return
                     if result != "SUCCESS":
                         await self._cant_go(job, leg, stop, j, tid, result)

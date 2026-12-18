@@ -85,6 +85,13 @@ async function routeLine(name: string, planner: string, poseKnown: boolean, noti
   }
 }
 
+/** The console server stopped answering: the page shows its last state, so nothing may be started from it. */
+const SERVER_DOWN: ToastInput = {
+  title: "The console server is not answering",
+  reason: "The page shows the last state it received, so it can't start a trip now.",
+  hint: "Start it again with Start-AgiBot-Console.bat - this page reconnects by itself.",
+};
+
 function notReady(failing: string[]): ToastInput {
   return {
     title: "Not ready to guide a visitor",
@@ -95,10 +102,11 @@ function notReady(failing: string[]): ToastInput {
 
 /** Go to a waypoint. onPlan shows the console's planned route on the map while the operator confirms. */
 export function useGuide(onPlan?: (p: RoutePreview) => void) {
-  const { state, confirm, run, notify } = useApp();
+  const { state, offline, confirm, run, notify } = useApp();
   return useCallback(
     async (room: Room) => {
       if (!state) return;
+      if (offline) return notify("error", SERVER_DOWN);
       if (!state.ready) {
         notify("warning", notReady(state.readiness.filter((r) => !r.ok).map((r) => r.text)));
         return;
@@ -121,15 +129,16 @@ export function useGuide(onPlan?: (p: RoutePreview) => void) {
       onPlan?.(null);
       if (ok) await run("navigate", { room: room.name });
     },
-    [state, confirm, run, notify, onPlan],
+    [state, offline, confirm, run, notify, onPlan],
   );
 }
 
 export function useTour() {
-  const { state, confirm, run, notify } = useApp();
+  const { state, offline, confirm, run, notify } = useApp();
   return useCallback(
     async (route: Route) => {
       if (!state) return;
+      if (offline) return notify("error", SERVER_DOWN);
       if (!state.ready) {
         notify("warning", notReady(state.readiness.filter((r) => !r.ok).map((r) => r.text)));
         return;
@@ -151,6 +160,6 @@ export function useTour() {
       });
       if (ok) await run("tour", { route: route.name });
     },
-    [state, confirm, run, notify],
+    [state, offline, confirm, run, notify],
   );
 }

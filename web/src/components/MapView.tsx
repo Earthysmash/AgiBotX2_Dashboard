@@ -22,8 +22,9 @@ type Props = {
   maxH?: string;
   empty?: ReactNode;
   footer?: (meta: MapMeta) => ReactNode;
-  /** LiDAR scan (level body frame, metres) drawn as red dots at a pose: the robot's estimate or the operator's */
-  scan?: { x: number; y: number; yaw: number; points: [number, number][]; manual?: boolean } | null;
+  /** LiDAR scan (level body frame, metres) drawn as red dots at a pose: the robot's estimate or the operator's. from:
+   *  where the robot was when the sweep came - the dots go there, the arrow stays at x / y / yaw */
+  scan?: { x: number; y: number; yaw: number; points: [number, number][]; manual?: boolean; from?: { x: number; y: number; yaw: number } } | null;
   /** virtual walls to draw; left out = this saved map's walls are fetched */
   walls?: Wall[];
   /** drawing a virtual wall: its corners so far (metres). A click adds a corner (onAdd), a straight line follows the
@@ -97,6 +98,9 @@ export function MapView({ source, rooms = [], target, picking = false, onPose, p
   useEffect(() => {
     if (!draw) setHover(null);
   }, [draw]);
+  // another map (or the live one while mapping): an error about the previous map no longer applies. Not on each retry
+  // below, so a map that stays unavailable doesn't flicker between the error and the loading placeholder.
+  useEffect(() => setErr(""), [source]);
   useEffect(() => {
     if (!source || source === "live") {
       setMeta(null);
@@ -384,14 +388,15 @@ export function MapView({ source, rooms = [], target, picking = false, onPose, p
               )}
               {scan &&
                 (() => {
-                  const c = Math.cos(scan.yaw);
-                  const sn = Math.sin(scan.yaw);
+                  const at = scan.from ?? scan;
+                  const c = Math.cos(at.yaw);
+                  const sn = Math.sin(at.yaw);
                   const [pu, pv] = px(scan.x, scan.y);
                   const mark = scan.manual ? COLORS.manual : COLORS.estimate;
                   return (
                     <g>
                       {scan.points.map(([bx, by], i) => {
-                        const [u, v] = px(scan.x + c * bx - sn * by, scan.y + sn * bx + c * by);
+                        const [u, v] = px(at.x + c * bx - sn * by, at.y + sn * bx + c * by);
                         return <circle key={i} cx={u} cy={v} r={sw * 0.9} fill={COLORS.scan} opacity={0.85} />;
                       })}
                       <circle cx={pu} cy={pv} r={r * 2.6} fill={mark} opacity={0.15} />

@@ -13,7 +13,6 @@ type Joint = { name: string; position: number | null; velocity: number | null; e
 type Group = { state: number; joints: Joint[]; age: number };
 type Motor = { motor_temp?: number; board_temp?: number; mcu_temp?: number; fan_speed?: number; age: number };
 type JointsData = { bridge: string; typed: boolean; groups: Record<string, Group>; motors: Record<string, Motor>; model: Figure | null };
-const COPY_URDF = "scp -r agi@10.0.1.41:/agibot/software/aimdk/extra/mc-rl/x2_urdf/X2_URDF-v1.3.0 C:\\X2\\Merging_X2_D1\\data\\robot_model\\";
 
 const GROUPS: [string, string][] = [
   ["leg", "Legs"],
@@ -114,9 +113,9 @@ export function Joints() {
               )}
             </>
           ) : (
-            <Empty icon={<Gauge className="h-5 w-5" />} title="No robot model on this PC yet">
-              Copy the robot's URDF folder (read-only) into the console's data folder, then reload:
-              <pre className="mt-2 overflow-x-auto rounded-lg bg-gray-900 p-3 text-left font-mono text-theme-xs text-gray-100">{COPY_URDF}</pre>
+            <Empty icon={<Gauge className="h-5 w-5" />} title="No robot model found">
+              The console ships the X2's model in the robot_model folder (X2_URDF-v1.3.0), and it is missing here. Download the project again, or put
+              a URDF folder with its meshes in data\robot_model, then reload this page.
             </Empty>
           )}
         </Card>

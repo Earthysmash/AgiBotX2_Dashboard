@@ -2,6 +2,7 @@
 import json
 import math
 import threading
+import time
 from pathlib import Path
 
 
@@ -10,7 +11,15 @@ class _Store:
         self.path, self.lock = path, threading.Lock()
         try:
             self.data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except OSError:
+            self.data = {}                              # not there yet
+        except ValueError:                              # damaged: kept aside, so the next save doesn't lose it
+            self.data = {}
+            try:
+                path.replace(path.with_name(f"{path.stem}.damaged-{time.strftime('%Y%m%d-%H%M%S')}{path.suffix}"))
+            except OSError:
+                pass
+        if not isinstance(self.data, dict):
             self.data = {}
 
     def _save(self):
@@ -89,6 +98,23 @@ class Routes(_Store):
         with self.lock:
             self.data[str(map_id)] = [r for r in self.data.get(str(map_id), []) if r["name"] != name]
             self._save()
+
+    def using(self, map_id, waypoint):
+        """The tours of the map that stop at this waypoint."""
+        with self.lock:
+            return [r["name"] for r in self.data.get(str(map_id), []) if any(s["waypoint"] == waypoint for s in r["stops"])]
+
+    def rename_waypoint(self, map_id, old, new):
+        """A waypoint was renamed: its tours stop at the new name. -> how many stops changed."""
+        n = 0
+        with self.lock:
+            for r in self.data.get(str(map_id), []):
+                for s in r["stops"]:
+                    if s["waypoint"] == old:
+                        s["waypoint"], n = new, n + 1
+            if n:
+                self._save()
+        return n
 
 
 class Walls(_Store):

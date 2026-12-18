@@ -1,10 +1,14 @@
 """AimDK HTTP JSON-RPC client for the X2 (standard library only).
 
-Every call is allow-listed. READ calls run freely. CONTROL calls change the robot and are only sent
-with confirmed=True (the UI asks the operator first), never in read-only mode, and are logged.
-Nothing for joints / kinematics is allowed.
+Every call is allow-listed. READ calls run freely. CONTROL calls change the robot: each needs confirmed=True and
+is written to the activity log. The console passes confirmed=True only for what the operator confirmed in the UI,
+for the goals of a trip that was started that way (or by a visitor's spoken "yes" to the robot's question), and for
+STOP. Read-only mode blocks every CONTROL call except the ones that stop something (STOP_CALLS): stopping must always
+work. Nothing for joints, kinematics or motion presets is allowed here (the optional greeting bow goes through the
+camera bridge, see bridge.py).
 """
 import json
+import os
 import secrets
 import threading
 import time
@@ -14,7 +18,7 @@ from collections import deque
 
 READ = {
     ("MappingService", "GetStoredMapNames"), ("MappingService", "GetCurrentWorkingMap"),
-    ("MappingService", "Get2DWholeMap"), ("LocalizationService", "GetTopoMsgs"),
+    ("MappingService", "Get2DWholeMap"),
     ("SLAMLocalizationService", "SLAMGetCurrentLocalizationState"), ("PncService", "ActionGetState"),
 }
 CONTROL = {
@@ -24,10 +28,13 @@ CONTROL = {
     ("PncService", "PlanningNaviToPose2D"), ("PncService", "ActionPause"),
     ("PncService", "ActionResume"), ("PncService", "ActionCancel"),
 }
+# CONTROL calls that stop something: allowed in read-only mode too (still confirmed and logged)
+STOP_CALLS = {
+    ("PncService", "ActionCancel"), ("PncService", "ActionPause"), ("RelocalizationService", "StopGlobalRelocalization"),
+}
 NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-
-NAV_SEND_TIMEOUT = 3.0   # s to wait for a reply to PlanningNaviToPose2D; the X2 sends none (it answers by task state)
+NAV_SEND_TIMEOUT = 3.0      # s to wait for a reply to PlanningNaviToPose2D; the X2 sends none (it answers by task state)
+LOG_MAX_BYTES = 5_000_000   # data/activity.log is renamed to activity.log.1 (replacing an older one) past this size
 
 
 def new_task_id():
@@ -49,22 +56,37 @@ class RpcError(Exception):
 
 
 class ActivityLog:
-    """Every command sent to the robot, newest last (shown in Settings)."""
+    """What the console did and sent to the robot, newest last: the last `size` lines in memory (the Activity page),
+    and every line appended to `path` (data/activity.log), which is renamed to activity.log.1 once it passes
+    max_bytes - so the folder holds at most about twice that."""
 
-    def __init__(self, path=None, size=300):
+    def __init__(self, path=None, size=300, max_bytes=LOG_MAX_BYTES):
         self.items, self.path, self.lock = deque(maxlen=size), path, threading.Lock()
+        self.max_bytes = max_bytes
 
     def add(self, kind, text):
         line = f"{time.strftime('%H:%M:%S')}  {kind:8} {text}"
-        with self.lock:
+        with self.lock:                                   # one writer at a time: whole lines, and a safe rotation
             self.items.append(line)
-        if self.path:
-            try:
-                self.path.parent.mkdir(parents=True, exist_ok=True)
-                with self.path.open("a", encoding="utf-8") as f:
-                    f.write(time.strftime("%Y-%m-%d ") + line + "\n")
-            except OSError:
-                pass
+            if self.path:
+                try:
+                    self.path.parent.mkdir(parents=True, exist_ok=True)
+                    self._rotate()
+                    with self.path.open("a", encoding="utf-8") as f:
+                        f.write(time.strftime("%Y-%m-%d ") + line + "\n")
+                except OSError:
+                    pass
+
+    def _rotate(self):
+        try:
+            if self.path.stat().st_size < self.max_bytes:
+                return
+        except OSError:                                   # no file yet
+            return
+        try:
+            os.replace(self.path, self.path.with_name(self.path.name + ".1"))
+        except OSError:                                   # e.g. the old one is open elsewhere: keep appending
+            pass
 
     def lines(self):
         with self.lock:
@@ -90,7 +112,7 @@ class AimDK:
         control = key in CONTROL
         if key not in READ and not control:
             raise RpcError(f"{service}/{method} is not allowed by this console")
-        if control and self.cfg.get("read_only"):
+        if control and self.cfg.get("read_only") and key not in STOP_CALLS:
             raise RpcError("Read-only mode is on (Settings) - command not sent")
         if control and not confirmed:
             raise RpcError("Command needs operator confirmation")
@@ -214,5 +236,8 @@ class AimDK:
         return str(out.get("task_id", "0")), str(out.get("state", "PncServiceState_UNDEFINED")).replace("PncServiceState_", "")
 
     def navigation_action(self, action, task_id, confirmed=False):
-        assert action in ("ActionPause", "ActionResume", "ActionCancel")
+        """ActionPause / ActionResume / ActionCancel of one navigation task (the exact task id). Cancel and pause also
+        work in read-only mode (STOP_CALLS)."""
+        if action not in ("ActionPause", "ActionResume", "ActionCancel"):
+            raise RpcError(f"PncService/{action} is not allowed by this console")
         return self.call("PncService", action, {"task_id": int(task_id)}, confirmed=confirmed)

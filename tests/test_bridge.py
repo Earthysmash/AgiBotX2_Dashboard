@@ -243,18 +243,23 @@ async def services():
                 await call_service(st, "/aimdk_5Fmsgs/srv/PlayTts", {}, timeout=1)
             except RuntimeError as exc:
                 missing = str(exc)
+            held = st.ws is not None
             sess.cancel()
-    return st, ok, refused, missing
+            try:
+                await sess
+            except asyncio.CancelledError:
+                pass
+    return st, ok, refused, missing, held
 
 
-st, ok, refused, missing = asyncio.run(services())
+st, ok, refused, missing, held = asyncio.run(services())
 check("service call: request encoded as CDR from the bridge's schema, answer decoded", ok["audio_volume"] == 35
       and ok["reponse"]["status"]["value"] == 1 and calls and calls[0][0] == 7 and calls[0][2] == "cdr"
       and calls[0][3]["audio_volume"] == 35, f"{ok} {calls[:1]}")
 check("a refused call raises with the robot's message", refused and "nope" in refused, str(refused))
-check("a service the bridge does not offer is reported (start it with the robot's types)", missing
-      and "does not offer" in missing, str(missing))
-check("the session lets go of the socket when it ends", st.ws is None or True)
+check("a service the bridge does not offer is reported (start it with the robot's types: Sensors or Joints page)",
+      missing and "does not offer" in missing and "Sensors or Joints page" in missing, str(missing))
+check("the session lets go of the socket when it ends", held and st.ws is None and st.pending == {})
 
 g = _joint_group({"state": {"value": 1}, "joints": [{"name": "left_knee", "position": 0.5, "velocity": 0.1, "effort": 2.5,
                                                        "error_code": 0}]}, 100.0)
@@ -403,5 +408,135 @@ seen, idle, missing = asyncio.run(stream_main())
 check("a stream of its own: only the topic asked for, until told to stop; the idle hook keeps ticking",
       [s[1] for s in seen] == [1, 2, 4] and all(s[0] == ROBOT_AUDIO for s in seen) and len(idle) >= 3, f"{seen} idle {len(idle)}")
 check("...and a bridge without that topic says so", "doesn't offer /agent/process_audio_output" in missing, missing)
+
+# ---- another viewer takes the bridge over ("kicked"): let go at once, wait about a minute, reconnect at once on a new URL
+from x2console import bridge as bridge_mod  # noqa: E402
+
+kick = {"connections": 0}
+
+
+async def fake_kicking_bridge(ws):
+    kick["connections"] += 1
+    await ws.send(json.dumps({"op": "serverInfo", "name": "fake", "capabilities": []}))
+    await ws.send(json.dumps({"op": "advertise", "channels": [
+        {"id": 1, "topic": TOPIC, "encoding": "cdr", "schemaName": "sensor_msgs/msg/CompressedImage", "schema": CI}]}))
+    await asyncio.sleep(0.2)
+    await ws.send(json.dumps({"op": "kicked", "message": "another viewer logged in"}))
+    try:
+        async for _ in ws:
+            pass
+    except websockets.ConnectionClosed:
+        pass
+
+
+async def kicked_main():
+    with socket.socket() as sk:
+        sk.bind(("127.0.0.1", 0))
+        port = sk.getsockname()[1]
+    st, url, out = BridgeState(), {"u": f"ws://127.0.0.1:{port}"}, {}
+    async with websockets.serve(fake_kicking_bridge, "127.0.0.1", port, subprotocols=["foxglove.websocket.v1"]):
+        task = asyncio.create_task(run_bridge(st, lambda: url["u"]))
+        t0 = time.time()
+        while st.status != "kicked" and time.time() - t0 < 3:
+            await asyncio.sleep(0.02)
+        out["kicked_after"], out["status"], out["ws"] = time.time() - t0, st.status, st.ws
+        await asyncio.sleep(1.5)
+        out["connections_while_waiting"], out["status_waiting"] = kick["connections"], st.status
+        url["u"] = f"ws://127.0.0.1:{port}/"               # Settings: a new bridge address
+        t1 = time.time()
+        while kick["connections"] < 2 and time.time() - t1 < 3:
+            await asyncio.sleep(0.02)
+        out["reconnect_after"] = time.time() - t1
+        task.cancel()
+    return out
+
+
+k = asyncio.run(kicked_main())
+check("kicked: the session lets go at once (no hour-long sleep): status 'kicked', socket released",
+      k["status"] == "kicked" and k["ws"] is None and k["kicked_after"] < 2, str(k))
+check("...it leaves the bridge to the other viewer for about a minute before reconnecting",
+      k["connections_while_waiting"] == 1 and k["status_waiting"] == "kicked" and 30 <= bridge_mod.KICKED_WAIT_S <= 120, str(k))
+check("...but a new bridge address in Settings connects at once", kick["connections"] >= 2 and k["reconnect_after"] < 2, str(k))
+
+
+# ---- the bridge closes the connection itself: the status doesn't stay 'live'
+async def fake_closing_bridge(ws):
+    await ws.send(json.dumps({"op": "serverInfo", "name": "fake", "capabilities": []}))
+    await ws.send(json.dumps({"op": "advertise", "channels": [
+        {"id": 1, "topic": TOPIC, "encoding": "cdr", "schemaName": "sensor_msgs/msg/CompressedImage", "schema": CI}]}))
+    async for m in ws:
+        d = json.loads(m)
+        if d["op"] == "subscribe":
+            await ws.send(bytes([1]) + struct.pack("<IQ", d["subscriptions"][0]["id"], time.time_ns()) + cdr_image())
+            await asyncio.sleep(0.3)
+            await ws.close()                                 # a clean close (code 1000)
+            return
+
+
+async def closing_main():
+    with socket.socket() as sk:
+        sk.bind(("127.0.0.1", 0))
+        port = sk.getsockname()[1]
+    st, seen = BridgeState(), []
+    st.camera_wanted_until = time.time() + 60
+    async with websockets.serve(fake_closing_bridge, "127.0.0.1", port, subprotocols=["foxglove.websocket.v1"]):
+        task = asyncio.create_task(run_bridge(st, lambda: f"ws://127.0.0.1:{port}"))
+        t_end = time.time() + 2.0
+        while time.time() < t_end:
+            if not seen or seen[-1] != st.status:
+                seen.append(st.status)
+            await asyncio.sleep(0.02)
+        task.cancel()
+    return st, seen
+
+
+st, seen = asyncio.run(closing_main())
+check("a bridge that closes the connection: status goes from 'live' to 'offline' (not 'live' for the 15 s wait)",
+      "live" in seen and seen[-1] == "offline" and st.ws is None and "closed" in st.detail, f"{seen} {st.detail}")
+
+
+# ---- call_service: only the allow-listed services; a connection that closed under a call is a RuntimeError
+async def svc_guard():
+    st = BridgeState()
+    out = {}
+    try:
+        await call_service(st, "/aimdk_5Fmsgs/srv/SetMcJointMove", {"joints": []})
+    except RuntimeError as exc:
+        out["refused"] = str(exc)
+
+    class ClosedWs:                                          # the socket closed, the session hasn't noticed yet
+        sent = 0
+
+        async def send(self, m):
+            ClosedWs.sent += 1
+            raise websockets.exceptions.ConnectionClosedError(None, None)
+    st.ws, st.send_lock, st.services = ClosedWs(), asyncio.Lock(), {"/aimdk_5Fmsgs/srv/SetVolume": SVC}
+    try:
+        await call_service(st, "/aimdk_5Fmsgs/srv/SetVolume", {"audio_volume": 30}, timeout=1)
+    except RuntimeError as exc:
+        out["closed"] = str(exc)
+    out["pending"], out["sent"] = dict(st.pending), ClosedWs.sent
+    return out
+
+
+g = asyncio.run(svc_guard())
+check("call_service refuses a service outside its allow-list, before sending anything",
+      "not allowed" in g.get("refused", "") and bridge_mod.SERVICES == {
+          "/aimdk_5Fmsgs/srv/GetVolume", "/aimdk_5Fmsgs/srv/SetVolume", "/aimdk_5Fmsgs/srv/PlayTts",
+          "/aimdk_5Fmsgs/srv/SetMcPresetMotion", "/aimdk_5Fmsgs/srv/GetMicSourceRequest"}, str(g))   # Get: read only
+check("a connection that closed under a call comes back as RuntimeError (shown as a bridge error, not a crash)",
+      "connection closed" in g.get("closed", "") and g["sent"] == 1 and g["pending"] == {}, str(g))
+check("lidar_empty_at is gone (nothing read it)", not hasattr(BridgeState(), "lidar_empty_at"))
+# the external mic: 1 mic + 1 reference channel (AimDK docs, Voice Control)
+from x2console.bridge import mic_piece  # noqa: E402
+_, ext = mic_piece({"mic_channels": 1, "ref_channels": 1, "info": {"channels": 2, "sample_rate": 16000},
+                    "data": {"data": b"\x00" * 1920}}, 1.0)
+_, arr = mic_piece({"mic_channels": 4, "ref_channels": 2, "info": {"channels": 6, "sample_rate": 16000},
+                    "data": {"data": b"\x00" * 5760}}, 1.0)
+_, old = mic_piece({"info": {"channels": 6}, "data": {"data": b""}}, 1.0)
+check("mic messages: external mic 1 + 1, built-in array 4 + 2, and an older message without the counts read as the array",
+      (ext["channels"], ext["mics"]) == (2, 1) and (arr["channels"], arr["mics"]) == (6, 4) and (old["channels"], old["mics"]) == (6, 4),
+      f"{ext} {arr} {old}")
+
 print(f"\n{sum(RESULTS)}/{len(RESULTS)} passed")
 sys.exit(0 if all(RESULTS) else 1)

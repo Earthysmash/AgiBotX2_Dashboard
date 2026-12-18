@@ -19,14 +19,15 @@ from x2console.robot import Robot  # noqa: E402
 
 def main():
     ap = argparse.ArgumentParser(description="AgiBot Console (X2 Ultra + D1 EDU)")
-    ap.add_argument("--read-only", action="store_true", help="block every command that changes the robot (this session)")
+    ap.add_argument("--read-only", action="store_true",
+                    help="block every command that changes the robot except STOP (this session only)")
     ap.add_argument("--port", type=int, help="local web port (default from settings, 8780)")
     ap.add_argument("--no-browser", action="store_true", help="do not open a browser window")
     args = ap.parse_args()
 
     cfg = config.load()
     if args.read_only:
-        cfg["read_only"] = True
+        config.read_only_session(cfg)            # this session only: config.json keeps its own read-only setting
     log = ActivityLog(config.DATA_DIR / "activity.log")
     api = AimDK(cfg, log)
     robot = Robot(cfg, api, LiveState(), BridgeState(), rooms.Rooms(config.DATA_DIR / "rooms.json"))
@@ -44,5 +45,5 @@ def main():
     uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
 
 
-if __name__ in {"__main__", "__mp_main__"}:
+if __name__ == "__main__":
     main()

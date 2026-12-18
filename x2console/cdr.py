@@ -1,6 +1,5 @@
-"""Decode ROS 2 CDR messages using the 'ros2msg' schema text sent by Foxglove-protocol bridges.
-
-Python port of the dashboard's js/cdr.js. uint8/byte/char arrays come back as bytes; other arrays as lists.
+"""Decode ROS 2 CDR messages using the 'ros2msg' schema text sent by Foxglove-protocol bridges (compile), and encode
+service requests the same way (compile_encoder). uint8/byte/char arrays come back as bytes; other arrays as lists.
 """
 import re
 import struct

@@ -1,7 +1,7 @@
 """Copies of the robot's maps on this PC (data/maps): every map the console reads from the robot is saved here, and
-maps can be imported from a PNG + JSON pair (the format of the robot's Get2DWholeMap answer, as in C:\\X2\\maps).
-When the robot's map service is down the console shows these copies - view only: the robot itself can only localize
-and navigate on maps its own map service has.
+maps can be imported from a PNG + JSON pair (the format of the robot's Get2DWholeMap answer, as this folder keeps
+them). When the robot's map service is down the console shows these copies - view only: the robot itself can only
+localize and navigate on maps its own map service has.
 """
 import io
 import json

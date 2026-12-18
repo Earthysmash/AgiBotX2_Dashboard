@@ -11,14 +11,16 @@ console's speech-to-text model, in English here - says what it heard in four ver
   4 both         nothing lost + the PC clean-up
 
 Each trial uses a different noise and loss pattern. The versions of trial 1 are saved in data/voice/sim/.
---lang th: Thai reception requests in Windows' Thai voice (Microsoft Pattara, via tools/thai_tts.ps1), heard by the
-console's own speech-to-text exactly as the console sets it up (Thai, the wake word and room names as hints) and
-judged the way the console decides: wake word heard and the right room.
+--lang th: Thai reception requests in Windows' Thai voice (Microsoft Pattara, via tools/thai_tts.ps1), said the way
+visitors talk to reception now (no wake word), heard by the console's own speech-to-text with the console's hint
+(assistant.stt_hint) and judged by the room the console would pick from what was heard (assistant.match).
 --model DIR: another faster-whisper model folder for the Thai tests (e.g. data/asr/faster-whisper-typhoon-turbo),
 run with the console's own speech-to-text settings.
-Run:  C:\\X2\\X2Console\\.venv\\Scripts\\python.exe -u tools\\voice_sim.py [--lang th] [--trials 8] [--model DIR]
+Run from the project folder, with the console's Python:
+  .venv\\Scripts\\python.exe -u tools\\voice_sim.py [--lang th] [--trials 8] [--model DIR]
 """
 import argparse
+import hashlib
 import subprocess
 import sys
 import time
@@ -30,7 +32,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from x2console import voicefx as fx  # noqa: E402
-from x2console.assistant import heard_wake, match, stt_hint  # noqa: E402
+from x2console.assistant import match, stt_hint  # noqa: E402
 from x2console.bridge import mic_audio  # noqa: E402
 
 SR, N = 16000, 480
@@ -38,11 +40,12 @@ TEXT = "Hello robot, please take me to meeting room A."
 MODEL = ROOT / "data" / "asr" / "faster-whisper-large-v3-turbo"
 OUT = ROOT / "data" / "voice" / "sim"
 VERSIONS = (("1 BEFORE", "before"), ("2 PC clean-up", "pc_cleanup"), ("3 bridge fix", "bridge_fix"), ("4 both", "both"))
-# Thai: what a visitor says, and the room the console should pick
-TH = (("หลิงชี หลิงชี พาไปห้องวินเทอร์หน่อยครับ", "Winter"),
-      ("หลิงชี หลิงชี ช่วยพาไปห้องรีเซฟชั่นหน่อยครับ", "Reception"),
-      ("หลิงชี หลิงชี ขอไปห้องเรสต์หน่อยได้ไหมครับ", "Rest"),
-      ("หลิงชี หลิงชี ห้องวินเทอร์ไปทางไหนครับ", "Winter"))
+# Thai: what a visitor says, and the room the console should pick. No wake word: reception listens without one (a
+# sentence starting with "หลิงชีหลิงชี" is for AgiBot's own assistant, and the console stays out of that conversation)
+TH = (("พาไปห้องวินเทอร์หน่อยครับ", "Winter"),
+      ("ช่วยพาไปห้องรีเซฟชั่นหน่อยครับ", "Reception"),
+      ("ขอไปห้องเรสต์หน่อยได้ไหมครับ", "Rest"),
+      ("ห้องวินเทอร์ไปทางไหนครับ", "Winter"))
 ROOMS_TH = {"Reception": ["รีเซฟชั่น"], "Winter": ["วินเทอร์"], "Rest": ["เรสต์"]}    # Thai phrases added on the Assistant page
 ROOMS_NOW = {"Reception": ["Reception"], "Winter": ["Winter"], "Rest": ["Rest"]}   # the phrases set today (2026-12-14)
 PROMPT_TH = stt_hint(["Reception", "Winter", "Rest"])                    # what the console tells Whisper
@@ -56,7 +59,7 @@ PROMPTS = (("P0 old (before 12-15)", "หลิงชีหลิงชี พ�
            ("P6 each room after พาไปห้อง", "หลิงชีหลิงชี พาไปห้อง Rest, พาไปห้อง Winter, พาไปห้อง Reception"),
            ("P7 = P6, Reception first", "หลิงชีหลิงชี พาไปห้อง Reception, พาไปห้อง Winter, พาไปห้อง Rest"),
            ("P8 Reception in the middle", "หลิงชีหลิงชี พาไปห้อง Winter, Reception, Rest"))
-TH_MORE = (("หลิงชี หลิงชี พาไปห้องเรสต์หน่อยครับ", "Rest"),)
+TH_MORE = (("พาไปห้องเรสต์หน่อยครับ", "Rest"),)
 # --recipes: ways to clean the 4 mics up, compared with nothing lost on the way (the bridge fix applied)
 RECIPES = (("a 1 mic as is", lambda m, k: fx.normalize(m[:, k])),
            ("b 4 mics", lambda m, k: fx.normalize(fx.mix_mics(m))),
@@ -93,6 +96,29 @@ def make_voice_th(path, text):
     subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
                     str(ROOT / "tools" / "thai_tts.ps1"), str(txt), str(path)], check=True)
     txt.unlink()
+
+
+def th_wav(text):
+    """Where the Thai test voice of this sentence is kept: named by its text, so a changed sentence gets a new one."""
+    return OUT / f"th_{hashlib.sha1(text.encode('utf-8')).hexdigest()[:10]}.wav"
+
+
+def thai_voices(sentences):
+    """The Thai test voices of these (text, room) sentences, made with Windows' Thai voice the first time."""
+    OUT.mkdir(parents=True, exist_ok=True)
+    voices = []
+    for i, (text, _) in enumerate(sentences):
+        wav = th_wav(text)
+        if not wav.exists():
+            print(f"making Thai test voice {i + 1}/{len(sentences)}...", flush=True)
+            make_voice_th(wav, text)
+        voices.append(read_wav(wav))
+    return voices
+
+
+def room_of(heard, rooms):
+    """The room the console would pick from what was heard (assistant.match), or None."""
+    return (match(heard, rooms) or {}).get("room")
 
 
 def read_wav(path):
@@ -230,8 +256,8 @@ def main_th(trials, model_dir=None):
     for text, room in TH:
         print(f"  \"{text}\"  -> {room}")
     print("Each trial: one of these made to sound like the X2's mics (highs down, fan noise, a different noise and loss")
-    print("pattern each time), heard by the console's own speech-to-text set up as the console does (Thai, the hint")
-    print(f"\"{PROMPT_TH}\"), and judged as the console decides: wake word heard + the right room. Versions:")
+    print("pattern each time), heard by the console's own speech-to-text with the console's hint")
+    print(f"\"{PROMPT_TH}\", and judged by the room the console would pick from what it heard. Versions:")
     print("  0 original     the clean voice, no robot (how good can it be)")
     print("  1 BEFORE       one mic, ~15% of the sound lost on the way, joined as it came (the console before)")
     print("  2 PC clean-up  the same lost sound, gaps patched + 4 mics + noise cut + highs lifted (the console now)")
@@ -239,14 +265,7 @@ def main_th(trials, model_dir=None):
     print("  4 both         nothing lost + the PC clean-up")
     print("Rooms are matched with Thai phrases (วินเทอร์ / รีเซฟชั่น / เรสต์) as if added on the Assistant page;")
     print("the last line also shows the result with today's phrases (the English names only).\n")
-    OUT.mkdir(parents=True, exist_ok=True)
-    voices = []
-    for i, (text, _) in enumerate(TH):
-        wav = OUT / f"th_voice{i + 1}.wav"
-        if not wav.exists():
-            print(f"making Thai test voice {i + 1}/{len(TH)}...", flush=True)
-            make_voice_th(wav, text)
-        voices.append(read_wav(wav))
+    voices = thai_voices(TH)
     print("loading the speech-to-text model on the CPU (the console's settings)...", flush=True)
     asr = console_asr(model_dir)
     labels = ("0 original",) + tuple(label for label, _ in VERSIONS)
@@ -267,14 +286,13 @@ def main_th(trials, model_dir=None):
             if t == 0:
                 write_wav(OUT / f"th_{label.split(' ', 1)[1].lower().replace(' ', '_').replace('-', '')}.wav", x)
             heard, took = asr.transcribe(x, PROMPT_TH)
-            m = match(heard, ROOMS_TH) or {}
-            wake = heard_wake(heard)
-            ok = wake and m.get("room") == room
+            got = room_of(heard, ROOMS_TH)
+            ok = got == room
             right[label] += ok
-            right_now[label] += wake and (match(heard, ROOMS_NOW) or {}).get("room") == room
-            why = "" if ok else ("  (no wake word)" if not wake else f"  (room: {m.get('room') or 'none'})")
+            right_now[label] += room_of(heard, ROOMS_NOW) == room
+            why = "" if ok else f"  (room: {got or 'none'})"
             print(f"  {label:14s} {'OK   ' if ok else 'WRONG'}  highs {fx.highs(x):4.1f}%  \"{heard}\"  ({took:.1f} s){why}", flush=True)
-    print(f"\nright decisions (wake word + the right room), of {trials}:")
+    print(f"\nright rooms, of {trials}:")
     for label in labels:
         print(f"  {label:14s} {right[label]}/{trials}    with today's English-only phrases: {right_now[label]}/{trials}")
     print(f"\nTrial 1's versions, to listen to: {OUT} (th_*.wav)")
@@ -286,17 +304,11 @@ def prompts_th(which, model_dir=None):
     sentences = TH + TH_MORE
     print("PC-only: which hint helps Whisper pick the right room? No robot is used.")
     print("Each sentence twice: the clean voice, and as the console now gets it (bridge fix + PC clean-up).")
-    print("Judged as the console decides: wake word + the right room. Hints:")
+    print("Judged by the room the console would pick from what was heard. Hints:")
     for name, text in chosen:
         print(f"  {name:26s} \"{text}\"")
     print()
-    voices = []
-    for i, (text, _) in enumerate(sentences):
-        wav = OUT / f"th_voice{i + 1}.wav"
-        if not wav.exists():
-            print(f"making Thai test voice {i + 1}...", flush=True)
-            make_voice_th(wav, text)
-        voices.append(read_wav(wav))
+    voices = thai_voices(sentences)
     asr = console_asr(model_dir)
     cases = []
     for (text, room), sp in zip(sentences, voices):
@@ -307,8 +319,8 @@ def prompts_th(which, model_dir=None):
         print(f"{name}: \"{hint}\"", flush=True)
         for text, room, how, x in cases:
             heard, took = asr.transcribe(x, hint)
-            ok = heard_wake(heard) and (match(heard, ROOMS_TH) or {}).get("room") == room
-            ok_now = heard_wake(heard) and (match(heard, ROOMS_NOW) or {}).get("room") == room
+            ok = room_of(heard, ROOMS_TH) == room
+            ok_now = room_of(heard, ROOMS_NOW) == room
             right[name][0] += ok
             right[name][1] += ok_now
             print(f"  {room:9s} {how:13s} {'OK   ' if ok else 'WRONG'}  \"{heard}\"  ({took:.1f} s)", flush=True)
@@ -322,20 +334,20 @@ def recipes(lang):
     print(f"PC-only: which clean-up recipe helps most ({'Thai' if lang == 'th' else 'English'})? No robot is used.")
     print("Nothing is lost on the way here (as with the bridge fix); the X2 mics' muffling and fan noise are simulated.")
     print("Each line: what the console's speech-to-text heard, judged " + (
-        "as the console decides (wake word + the right room)." if lang == "th" else "right only if every word is."))
+        "by the room the console would pick from it." if lang == "th" else "right only if every word is."))
     for name, _ in RECIPES:
         print(f"  {name}")
     print("(\"highs\" = share of the voice in 1-4 kHz. c and f: no noise cut, the voice's lowest notes kept;")
     print(" e: noise cut, below 150 Hz cut. The 4 mics are lined up on the voice band, 300-4000 Hz.)\n")
     if lang == "th":
         from x2console.asr import Asr
-        voices = [read_wav(OUT / f"th_voice{i + 1}.wav") for i in range(len(TH))]
+        voices = thai_voices(TH)
         asr = Asr(ROOT / "data" / "asr")
         runs = [(i, seed) for seed in (5, 6, 7) for i in (0, 1, 3)]      # Winter, Reception, Winter (Rest never works)
 
         def judge(x, i):
             heard, took = asr.transcribe(x, PROMPT_TH)
-            return heard_wake(heard) and (match(heard, ROOMS_TH) or {}).get("room") == TH[i][1], heard, took
+            return room_of(heard, ROOMS_TH) == TH[i][1], heard, took
     else:
         from faster_whisper import WhisperModel
         voices = [read_wav(OUT / "voice.wav")]

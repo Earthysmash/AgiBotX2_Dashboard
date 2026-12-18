@@ -83,23 +83,27 @@ check("start next to a wall is snapped into open space", planner.plan(grid, near
 class FakeAPI:
     def __init__(self):
         self.sent, self.actions, self.n, self.fail_at = [], [], 0, None
+        self.seq, self.maps, self.action_ids = {}, [], []     # task id -> goal number; map of each goal; (action, id)
 
     def map_image(self, map_id):
         return {"id": map_id, "name": "synthetic", "png": PNG, **META}
 
-    def navigate_to(self, map_id, x, y, yaw, confirmed=False):
-        assert confirmed
+    def navigate_to(self, map_id, x, y, yaw, confirmed=False, task_id=None):
+        assert confirmed and task_id, "goals go out confirmed, with the task id the console chose"
         self.n += 1
+        self.seq[str(task_id)] = self.n
         self.sent.append((x, y, yaw))
-        return str(self.n)
+        self.maps.append(str(map_id))
+        return str(task_id)                                  # the X2 sends no reply: the console's id stands
 
     def navigation_state(self, task_id="0"):
-        if self.fail_at and int(task_id) == self.fail_at:
+        if self.fail_at and self.seq.get(str(task_id)) == self.fail_at:
             return task_id, "FAILED"
         return task_id, "SUCCESS"
 
     def navigation_action(self, action, task_id, confirmed=False):
         self.actions.append(action)
+        self.action_ids.append((action, str(task_id)))
 
 
 navigator.POLL_S = 0.01
@@ -228,6 +232,90 @@ async def scenarios():
     except Exception as exc:
         check("second job refused while one runs", "already running" in str(exc))
     nav.cancel()
+    await wait_done(nav)
+
+    # the X2 never answers a goal (its request runs to the 3 s timeout): STOP must name the task meanwhile
+    cfg, api, robot, nav = make()
+    robot.set_pose(*start, "set by operator")
+    seen = {}
+    plain_send = api.navigate_to
+
+    def slow_goal(*a, **k):
+        seen["job"], seen["trip"] = nav.job["task_id"], (robot.trip or {}).get("task_id")
+        _t.sleep(0.4)
+        return plain_send(*a, **k)
+    api.navigate_to = slow_goal
+    api.navigation_state = lambda task_id="0": (task_id, "RUNNING")
+    nav.start("trip", "A", [stopA])
+    for _ in range(300):
+        if seen:
+            break
+        await asyncio.sleep(0.01)
+    tid = seen.get("job")
+    check("the task is named and followed before its goal goes out (STOP and Pause can act on it)",
+          tid and seen.get("trip") == tid, str(seen))
+    nav.cancel()                                         # STOP while the goal is still on its way
+    await asyncio.sleep(0.6)
+    check("...and once that goal is out, the task is cancelled again (the STOP may have reached the robot first)",
+          ("ActionCancel", tid) in api.action_ids and nav.public()["state"] == "cancelled", str(api.action_ids))
+
+    # Pause pressed while the goal was on its way: paused again once it is out
+    cfg, api, robot, nav = make()
+    robot.set_pose(*start, "set by operator")
+    plain_send = api.navigate_to
+
+    def slow_goal2(*a, **k):
+        _t.sleep(0.3)
+        return plain_send(*a, **k)
+    api.navigate_to = slow_goal2
+    api.navigation_state = lambda task_id="0": (task_id, "PAUSED" if nav.job and nav.job["paused"] else "RUNNING")
+    nav.start("trip", "A", [stopA])
+    for _ in range(300):
+        if nav.job["task_id"]:
+            break
+        await asyncio.sleep(0.01)
+    nav.set_paused(True)
+    await asyncio.sleep(0.6)
+    check("a Pause sent before the goal arrived is sent again once the goal is out",
+          ("ActionPause", nav.job["task_id"]) in api.action_ids, str(api.action_ids))
+    nav.cancel()
+    await wait_done(nav)
+
+    # the X2 reports FAILED for a task it is still starting (robot test 2026-12-16 19:57: the console said "can't go"
+    # while the robot walked): the state is read only once the goal request is over
+    cfg, api, robot, nav = make()
+    robot.set_pose(*start, "set by operator")
+    plain_send = api.navigate_to
+
+    def starting(*a, **k):
+        _t.sleep(0.3)                                    # the request runs to its timeout; the robot is starting
+        return plain_send(*a, **k)
+    api.navigate_to = starting
+    api.navigation_state = lambda task_id="0": (task_id, "SUCCESS" if str(task_id) in api.seq else "FAILED")
+    nav.start("trip", "A", [stopA])
+    await wait_done(nav)
+    check("a task the robot is still starting is not taken for failed: the trip goes on to the end",
+          nav.public()["state"] == "done", f"{nav.public()['state']} {nav.public().get('reason')}")
+
+    # a trip keeps the map it started on, even if the working map changes under it
+    cfg, api, robot, nav = make()
+    robot.set_pose(*start, "set by operator")
+    plain_send = api.navigate_to
+
+    def switch_map(*a, **k):
+        tid = plain_send(*a, **k)
+        robot.working = "2"
+        return tid
+    api.navigate_to = switch_map
+    nav.start("tour", "demo", [stopA, stopB])
+    await wait_done(nav)
+    check("every goal of a trip goes to the map it started on", len(api.maps) >= 2 and set(api.maps) == {"1"}, str(api.maps))
+    robot.working = None
+    try:
+        nav.start("trip", "A", [stopA])
+        check("no trip without a working map", False)
+    except Exception as exc:
+        check("no trip without a working map", "No working map" in str(exc), str(exc))
 
 
 asyncio.run(scenarios())
@@ -401,6 +489,12 @@ store.remove("1", w2["id"])
 check("delete", [w["id"] for w in store.list("1")] == [w1["id"]] and store.add("1", [[0, 0], [1, 0]])["name"] == "Virtual wall 1")   # renamed wall 1 freed the name
 
 
+def cancels_only(api):
+    """The task was cancelled: once, or twice when the wall was hit while its goal request was still open (the X2 lets
+    that request run to its 3 s timeout, and a cancel that reaches the robot before the goal is sent again)."""
+    return api.actions in (["ActionCancel"], ["ActionCancel", "ActionCancel"])
+
+
 async def wall_scenarios():
     import time as _t
     tmp = Path(tempfile.mkdtemp())
@@ -434,7 +528,7 @@ async def wall_scenarios():
     await wait_done(nav, timeout=5)
     j = nav.public()
     check("the robot's own route through a virtual wall: task cancelled, wall named",
-          j["state"] == "failed" and api.actions == ["ActionCancel"] and "crosses the virtual wall 'Virtual wall 1'" in (j.get("reason") or "")
+          j["state"] == "failed" and cancels_only(api) and "crosses the virtual wall 'Virtual wall 1'" in (j.get("reason") or "")
           and (j.get("wall_hit") or {}).get("how") == "route", f"{j.get('reason')} | {api.actions}")
     check("the bridge was asked to follow the route topics", robot.bridge.paths_wanted_until > _t.time())
 
@@ -461,7 +555,7 @@ async def wall_scenarios():
     nav.start("trip", "A", [stopA])
     await wait_done(nav, timeout=5)
     j = nav.public()
-    check("the robot at a virtual wall: task cancelled", j["state"] == "failed" and api.actions == ["ActionCancel"]
+    check("the robot at a virtual wall: task cancelled", j["state"] == "failed" and cancels_only(api)
           and (j.get("wall_hit") or {}).get("how") == "position", f"{j.get('reason')} | {api.actions}")
 
     # console plans: the via-points go round the wall (no leg crosses it)

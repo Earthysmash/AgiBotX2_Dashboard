@@ -1,12 +1,15 @@
-"""JSON API + the React web UI (web/dist) for the X2 Reception Console.
+"""JSON API + the React web UI (web/dist) for the AgiBot Console (X2 Ultra + D1 EDU).
 
 Safety (enforced here on the server, not only in the browser):
 - run.py binds to 127.0.0.1 only, and every /api request must carry a localhost Host header (no DNS rebinding);
 - every POST/DELETE needs the X-X2-Console header - browsers cannot add it cross-site because CORS is off;
-- every robot command also needs "X-X2-Confirm: yes", which the UI sends only after the operator confirms a dialog
-  (STOP is the one exception the UI sends at once);
-- commands still pass AimDK's allow-list, the read-only switch and the activity log (aimdk.py);
-- Go is refused here unless every readiness check passes.
+- /api/cmd/* (mapping, relocalization, trips, tours, STOP) needs "X-X2-Confirm: yes", which the UI sends only after
+  the operator confirms a dialog (STOP is the one the UI sends at once); map and relocalization commands are refused
+  while a trip runs;
+- AimDK commands pass aimdk.py's allow-list, the read-only switch (STOP still works in read-only) and the activity
+  log; speech, volume and the greeting bow/wave go through the bridge's allow-listed services (bridge.call_service);
+- Go - and a voice trip, which starts only after the robot asked and heard "yes" - is refused unless every readiness
+  check passes; the voice, greeting and trip-speech loops act only while the X2 is the selected robot.
 """
 import asyncio
 import base64
@@ -24,11 +27,13 @@ from urllib.parse import quote
 from . import __version__, config, errors, mapview, planner, robotmodel, rooms
 from . import asr as asr_module
 from .aimdk import RpcError
-from .assistant import GESTURES, SWITCHES as ASSISTANT_SWITCHES, Assistant, heard_wake, stt_hints
-from .voicecmd import CONFIRM_S, MicEar, TripSpeech, VoiceAgent
-from .bridge import (CAMERA_HOLD, CAMERAS, JOINT_HOLD, MIC_TOPIC, ROBOT_AUDIO, TTS_STATUS, call_service, mic_audio, mic_piece,
+from .assistant import GESTURES, SWITCHES as ASSISTANT_SWITCHES, Assistant, heard_wake
+from .voicecmd import (CONFIRM_S, EAR_END, EAR_END_ANSWER, EAR_MAX_ANSWER_S, EAR_MAX_S, PARTIAL_EVERY_S, MicEar,
+                       TripSpeech, VoiceAgent, preview, speech_s)
+from .bridge import (CAMERA_HOLD, CAMERAS, JOINT_HOLD, MIC_SOURCE, MIC_TOPIC, ROBOT_AUDIO, TTS_STATUS, call_service, mic_audio,
+                     mic_piece,
                      publish_reloc_pose, record_audio, robot_sound, run_bridge, stream_topics)
-from .greeter import GREET_CAMERA, CameraRanker, FaceDetector, Greeter, YuNetDetector
+from .greeter import GREET_CAMERA, Greeter, YuNetDetector
 from .d1 import D1Error, D1Service
 from .navigator import MIN_CLEARANCE_M, NO_ROUTE_GAP, Navigator
 from .robot import RELOC_TIMEOUT_S
@@ -158,6 +163,9 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
                assistant=None, walls=None, asr=None):
     """start_live() starts the MQTT subscriber; background=False (tests) runs no poller, bridge or MQTT."""
     tasks, png_cache, fit_cache, link_up, pc_net = [], {}, {}, {}, {}
+    running = set()                     # one-off background tasks (a listening test), kept referenced until they end
+    NO_STT = ("Speech-to-text isn't installed on this PC - run Start-AgiBot-Console.bat again (it installs "
+              "requirements.txt), or: .venv\\Scripts\\python.exe -m pip install -r requirements.txt")
     walls = walls or rooms.Walls(config.DATA_DIR / "walls.json")
     asr = asr or asr_module.Asr(config.DATA_DIR / "asr")
     voice = {"state": "idle"}           # the listening test: idle | recording | transcribing | done | error
@@ -203,6 +211,7 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
                 pass
 
     app = FastAPI(title="AgiBot Console", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.nav = nav                 # tests reach the navigator (as they do the voice agent and the greeter)
 
     # ------------------------------------------------------------------ guard
     @app.middleware("http")
@@ -353,9 +362,9 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
             raise ApiError(400, "Robot must be x2 or d1")
         current = cfg.get("robot", "x2")
         if new != current:
-            if current == "x2" and (nav.busy() or robot.nav_state in ("RUNNING", "PAUSED")):
+            if current == "x2" and (nav.busy() or active_trip() or robot.nav_state in ("RUNNING", "PAUSED")):
                 raise ApiError(409, "The X2 is navigating - stop it before switching robots")
-            if current == "d1" and d1.reachable():
+            if current == "d1" and await asyncio.to_thread(d1.reachable):
                 try:
                     st, m = await asyncio.to_thread(d1.relay, "GET", "/api/motion")
                 except D1Error:
@@ -383,19 +392,29 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
         except (TypeError, ValueError) as exc:
             raise ApiError(400, "Image size must be a number (320 or 640)") from exc
         source = str(d.get("source") or cfg["d1_source"]).strip()
-        result = await asyncio.to_thread(d1.start, mode, imgsz, source)
+        log.add("COMMAND", f"D1 server start ({mode}, {imgsz} px)")
+        try:
+            result = await asyncio.to_thread(d1.start, mode, imgsz, source)
+        except D1Error as exc:
+            log.add("FAILED", f"D1 server start: {exc}")
+            raise
         cfg.update(d1_mode=mode, d1_imgsz=imgsz, d1_source=source)
         config.save(cfg)
         return ok(f"D1 server starting ({mode})", **result)
 
     @app.post("/api/d1/service/stop")
     async def d1_stop():
+        log.add("COMMAND", "D1 server stop")
         return ok("D1 server stopped", **(await asyncio.to_thread(d1.stop)))
 
     @app.api_route("/api/d1/x/{path:path}", methods=["GET", "POST"])
     async def d1_relay(path: str, request: Request):
         body = await body_of(request) if request.method == "POST" else None
+        if request.method == "POST":                       # STOP, event reviews, survey captures: in the activity log
+            log.add("COMMAND", f"D1 /{path[:80]} {str(body)[:120]}")
         status, data = await asyncio.to_thread(d1.relay, request.method, "/" + path, body)
+        if request.method == "POST":
+            log.add("OK" if status < 400 else "FAILED", f"D1 /{path[:80]}: HTTP {status}")
         return JSONResponse(data, status_code=status)
 
     # ------------------------------------------------------------------- maps
@@ -466,8 +485,7 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
         return {"switches": {k: c[k] for k in ASSISTANT_SWITCHES}, "replies": c["replies"],
                 "map_id": mid, "map_name": robot.map_name(mid) if mid else "",
                 "rooms": [{"name": n, "phrases": p} for n, p in helper.phrases_for(mid, room_names(mid)).items()],
-                # voice commands and trip speech act through the robot's bridge; the bow needs the face detector (greeter.py)
-                "links": {"voice": True, "speak": True, "greet": True}, "live": assistant_live(),
+                "live": assistant_live(),
                 "greet_hours": c["greet_hours"], "greet_colour": c["greet_colour"], "greet_gesture": c["greet_gesture"]}
 
     @app.get("/api/assistant/live")
@@ -478,22 +496,31 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
     @app.post("/api/assistant")
     async def assistant_save(request: Request):
         d = await body_of(request)
+        if "phrases" in d and str(d.get("map_id") or "") != str(robot.working or ""):
+            raise ApiError(409, "The working map changed since this page was opened - reload it, then save the phrases "
+                                "for the rooms of the map in use")
         try:
             helper.save(d, robot.working, room_names(robot.working))
         except ValueError as exc:
             raise ApiError(400, str(exc)) from exc
         return ok("Assistant settings saved")
 
+    def live_answer(text):
+        """What live listening would do with this sentence (voicecmd.preview: the same rules as the voice commands)."""
+        mid = robot.working
+        rooms = helper.phrases_for(mid, room_names(mid)) if mid else {}
+        return preview(text, rooms, helper.reply)
+
     @app.post("/api/assistant/try")
     async def assistant_try(request: Request):
-        """What the robot would do if a visitor said this sentence. Sends nothing to the robot."""
+        """What the robot would do if someone near it said this sentence - the live listening rules. Sends nothing."""
         d = await body_of(request)
         text = str(d.get("text") or "").strip()
         if not text:
             raise ApiError(400, "Type what a visitor might say")
         if not robot.working:
             raise ApiError(400, "No working map - its rooms are what visitors can ask for")
-        return helper.answer(text, robot.working, room_names(robot.working))
+        return await asyncio.to_thread(live_answer, text)
 
     @app.get("/api/rooms")
     def rooms_list(map_id: str = ""):
@@ -518,7 +545,12 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
         mid = map_id or robot.working
         if not mid:
             raise ApiError(400, "No working map")
+        used = routes.using(mid, name)
+        if used:
+            raise ApiError(409, f"Waypoint {name} is a stop of the tour{'s' if len(used) > 1 else ''} {', '.join(used)} - "
+                                "take it out of the tour first")
         robot.rooms.remove(mid, name)
+        helper.forget_room(mid, name)                       # its visitor phrases go with it
         return ok(f"Room {name} deleted")
 
     # ------------------------------------------------------------ virtual walls (on this PC, per map)
@@ -565,13 +597,16 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
         d = await body_of(request)
         mid = str(d.get("map_id") or robot.working or "")
         try:
-            robot.rooms.update(mid, str(d["old_name"]), str(d.get("name", d["old_name"])), float(d["x"]), float(d["y"]),
-                               math.radians(float(d.get("yaw_deg") or 0)))
+            old, new = str(d["old_name"]), str(d.get("name", d["old_name"])).strip()
+            robot.rooms.update(mid, old, new, float(d["x"]), float(d["y"]), math.radians(float(d.get("yaw_deg") or 0)))
         except (KeyError, TypeError) as exc:
             raise ApiError(400, "Waypoint needs old_name, x and y") from exc
         except ValueError as exc:
             raise ApiError(400, str(exc)) from exc
-        return ok(f"Waypoint {str(d.get('name', d['old_name'])).strip()} updated")
+        if new != old:                                      # tours and visitor phrases follow the new name
+            routes.rename_waypoint(mid, old, new)
+            helper.rename_room(mid, old, new)
+        return ok(f"Waypoint {new} updated")
 
     # ------------------------------------------------------- tours (routes)
     @app.get("/api/routes")
@@ -661,11 +696,18 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
         t = robot.trip
         return t if t and not t.get("ended") else None
 
+    MAP_COMMANDS = {"start-mapping", "discard-mapping", "save-mapping", "set-working", "relocalize", "relocalize-pose",
+                    "relocalize-at"}
+
     @app.post("/api/cmd/{action}")
     async def command(action: str, request: Request):
         d = await body_of(request)
         if request.headers.get("x-x2-confirm") != "yes":
             raise ApiError(403, "Command needs operator confirmation")
+        if cfg.get("robot", "x2") != "x2" and action != "nav-cancel":     # its state isn't followed then (robot.py)
+            raise ApiError(409, "The D1 EDU is selected - switch to the X2 Ultra first")
+        if action in MAP_COMMANDS and (nav.busy() or active_trip()):
+            raise ApiError(409, "A trip is running - stop it before changing maps or relocalizing")
 
         if action == "start-mapping":
             await asyncio.to_thread(api.start_mapping, confirmed=True)
@@ -720,7 +762,7 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
         if action in ("navigate", "tour"):
             if cfg.get("read_only"):
                 raise ApiError(403, "Read-only mode is on (Settings) - command not sent")
-            if nav.busy():
+            if nav.busy() or active_trip():
                 raise ApiError(409, "A trip is already running - stop it first")
             if not robot.ready_to_guide():
                 missing = [t for o, t in robot.readiness() if not o]
@@ -746,14 +788,16 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
             nav.set_paused(action == "nav-pause")
             return ok("Paused" if action == "nav-pause" else "Resumed")
 
-        if action == "nav-cancel":
+        if action == "nav-cancel":                          # STOP: works in read-only mode too (aimdk.py)
             t = active_trip()
             job_tid = nav.job.get("task_id") if nav.busy() else None
             tid = job_tid or (t["task_id"] if t else robot.nav_task)   # read the running task BEFORE cancelling
-            nav.cancel()                                     # stop sending via-points
+            nav.cancel(end_trip=False)                      # no more goals; the robot's task stays followed...
+            if str(tid or "0") == "0" and robot.nav_state not in ("RUNNING", "PAUSED"):
+                return ok("Trip stopped - no robot task was running")
             await asyncio.to_thread(api.navigation_action, "ActionCancel", tid, confirmed=True)
-            if t and not t.get("ended"):
-                t["ended"], t["state"] = time.time(), "CANCELLED"
+            if t and not t.get("ended"):                    # ...until the robot took the cancel: a STOP that failed
+                t["ended"], t["state"] = time.time(), "CANCELLED"   # keeps STOP on screen to press again
             return ok("Stop sent")
 
         if action == "relocalize-pose":
@@ -796,8 +840,8 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
             return ok("Position sent; the robot relocalizes from it")
 
         if action == "relocalize-at":
-            # The X2's relocalize-with-pose request is not confirmed yet (read-only check: C:\X2\inspect\inspect8.sh),
-            # so: remember the operator's pose for route planning, and run the robot's documented global relocalization.
+            # The robot's own global relocalization, with the operator's pose kept as the console's route start
+            # (relocalize-pose above sends the pose itself to the robot).
             if not robot.working:
                 raise ApiError(400, "No working map - set one first")
             try:
@@ -817,6 +861,7 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
         """The latest LiDAR scan (level body frame, metres) and the robot's own pose estimate, for the overlay."""
         b, now = robot.bridge, time.time()
         scan = robot.fresh_scan(max_age=60.0) or []          # the robot stands still: a scan up to 1 min old still fits
+        scan_at = robot.scan_pose()
         step = max(1, len(scan) // 700)
         sp = robot.fresh_slam(max_age=5.0) or robot.live_pose()   # the bridge's SLAM pose, else the robot's MQTT pose
         good_at = b.lidar[1] if b.lidar else 0.0
@@ -827,6 +872,8 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
             # live bridge, but no LiDAR frame with points for 10 s (the robot sends empty frames, or none at all)
             "lidar_empty": b.status == "live" and now - b.connected_at > 10 and now - good_at > 10,
             "slam": {"x": sp["x"], "y": sp["y"], "yaw": sp["yaw"], "age": now - sp["at"]} if sp else None,
+            # where the robot was when that sweep arrived: its points are drawn from there (the arrow at "slam")
+            "scan_pose": {k: scan_at[k] for k in ("x", "y", "yaw")} if scan and scan_at else None,
             "match": robot.scan_match,
         }
 
@@ -900,6 +947,8 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
             raise ApiError(400, "Planner must be 'console' or 'robot'")
         if not MIN_CLEARANCE_M <= new["plan_inflate_m"] <= 1.5 or not 2.0 <= new["plan_via_max_m"] <= 30.0:
             raise ApiError(400, f"Wall clearance {MIN_CLEARANCE_M}-1.5 m, longest leg 2-30 m")
+        if new["read_only"] != bool(cfg["read_only"]):    # the operator changed it: no longer run.py's --read-only only
+            cfg.pop("_read_only_session", None)
         cfg.update(new)
         config.save(cfg)
         return ok("Settings saved")
@@ -1023,19 +1072,19 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
         trace, r = await robot_say(text, interrupt=bool(d.get("interrupt")))
         return ok("Sent to the robot's speech", trace_id=trace, reply=json_safe(r))
 
-    async def robot_say(text, interrupt=False):
+    async def robot_say(text, interrupt=False, log_as=None):
         """The robot says this (its own text-to-speech, PlayTts through the bridge) -> (trace id, reply). interrupt:
-        cut in on speech of the same priority (AimDK: true interrupts, false queues behind it)."""
+        cut in on speech of the same priority (AimDK: true interrupts, false queues behind it). log_as: what the
+        activity log says instead of the text (a greeting names no one's clothes there)."""
         trace = f"x2c-{int(time.time() * 1000)}"
         robot.bridge.tts_wanted_until = time.time() + 120        # follow /interaction/tts_status for the answer
-        log.add("COMMAND", f'PlayTts "{text[:80]}" (bridge)')
+        log.add("COMMAND", f"PlayTts {log_as or repr(text[:80])} (bridge)")
         try:
             r = await bridge_call(PLAY_TTS, {"tts_req": {"text": text, "priority_level": {"value": 6}, "domain": "x2-console",
                                                          "trace_id": trace, "is_interrupted": bool(interrupt)}})
         except ApiError as exc:
             log.add("FAILED", f"PlayTts: {exc.message}")
             raise
-        log.add("OK", "PlayTts sent")
         return trace, r
 
     def json_safe(v):
@@ -1072,47 +1121,111 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
         return dict(entry)
 
     # ------------------------------------------- voice commands and trip speech (the Assistant page's switches)
-    vc_status = {"state": "off", "detail": "", "heard_at": None, "agibot_at": None}
+    vc_status = {"state": "off", "detail": "", "heard_at": None, "agibot_at": None, "failed": "", "audio_at": None,
+                 "mic_source": None}     # mic_source: "built-in" | "external" (the robot's GetMicSourceRequest / topic)
+    GET_MIC_SOURCE = "/aimdk_5Fmsgs/srv/GetMicSourceRequest"
+
+    def mic_source_of(msg):
+        """GetMicSourceRequest's answer or a MicSourceChange message -> "built-in" (0) / "external" (non-zero) / None.
+        AimDK docs: mic_source 0 = built-in mic, non-zero = external mic."""
+        if isinstance(msg, dict):
+            for k, v in msg.items():
+                if "source" in str(k).lower() and isinstance(v, (int, float)) and not isinstance(v, bool):
+                    return "built-in" if int(v) == 0 else "external"
+            for v in msg.values():
+                found = mic_source_of(v)
+                if found:
+                    return found
+        return None
+
+    async def read_mic_source():
+        """Which mic the robot uses now (a read-only service call), shown on the Assistant page."""
+        try:
+            got = mic_source_of(await bridge_call(GET_MIC_SOURCE, {}))
+            if got:
+                vc_status["mic_source"] = got
+        except ApiError:
+            pass                                            # older robot software or no message types: unknown
     vc_bursts = []                      # [[start, end]]: AgiBot's own assistant hearing someone, or speaking
-    vc_ear = app.state.voice_ear = MicEar()
+    app.state.voice_ear = MicEar()      # a new one for each connection to the robot's microphones (voice_loop)
+
+    def x2_selected():
+        return cfg.get("robot", "x2") == "x2"
 
     def agibot_heard(t0, t1):
         """Did AgiBot's own assistant hear (or answer) around this stretch? Then it's that conversation, not reception."""
         return any(a - 1.0 <= t1 and t0 <= b + 1.0 for a, b in vc_bursts)
 
+    own_playing = set()                 # trace ids of the console's own lines the robot is saying now
+    OWN_TAIL_S = 0.1                    # after the robot reports its speech ended (the mics mute 180 ms more anyway)
+
+    def note_agibot(topic, msg, now):
+        """The robot's speech status and AgiBot's own audio, fed by the voice loop and the greeting loop (whichever
+        runs). The console's own lines: when the robot really starts and stops saying them - the "still talking"
+        window the voice commands wait out (estimated from the text, it was ~1 s too long and dropped quick answers,
+        robot test 2026-12-16). AgiBot's audio, or its speech starting or playing: its assistant is in a conversation."""
+        if topic == TTS_STATUS:
+            trace, st = str(msg.get("trace_id", "")), int((msg.get("tts_status") or {}).get("value", 0))
+            if trace.startswith("x2c-"):
+                if st in (1, 2) and trace not in own_playing:
+                    own_playing.add(trace)
+                    agent.speaking_until = max(agent.speaking_until, now + speech_s(msg.get("text", "")))
+                elif st in (3, 4, 5, 7):                 # end, stopped, error, not queued
+                    own_playing.discard(trace)
+                    if not own_playing:
+                        agent.speaking_until = min(agent.speaking_until, now + OWN_TAIL_S)
+                return
+            if st not in (1, 2):
+                return                                   # speech ending
+        if vc_bursts and now - vc_bursts[-1][1] < 1.5:       # AgiBot hearing someone, or answering
+            vc_bursts[-1][1] = max(vc_bursts[-1][1], now)
+        else:
+            vc_bursts.append([now, now])
+            del vc_bursts[:-50]
+        vc_status["agibot_at"] = now
+
     def guide_problem():
         """Why the robot can't guide a visitor now ("" when it can): the same checks as the Go button."""
+        if not x2_selected():
+            return "the D1 EDU is selected"
         if cfg.get("read_only"):
             return "read-only mode is on"
-        if nav.busy():
+        if nav.busy() or active_trip():
             return "a trip is running"
         if not robot.ready_to_guide():
             return "not ready: " + "; ".join(t for o, t in robot.readiness() if not o)
         return ""
 
     async def voice_guide(name):
+        why = guide_problem() or ("" if helper.config()["voice"] else "voice commands were switched off")
+        if why:                                              # checked again at the last moment: the yes took seconds
+            raise RuntimeError(why)
         room = find_room(name)
         job = nav.start("trip", room["name"], [dict(room, dwell=0)])
         job["by_voice"] = True                               # its go line was said already (trip speech)
         log.add("COMMAND", f"Voice command: guiding to {room['name']} (the visitor said yes)")
 
-    async def voice_transcribe(audio, expecting):
-        # one fast pass of the Thai model, no hint (asr.transcribe_command): the listening test keeps the language check
+    async def voice_stt(audio):
+        # one fast pass of the Thai model, no hint (asr.transcribe_command) - the listening tests use the same
         async with asr_lock:
             return await asyncio.to_thread(asr.transcribe_command, audio)
 
     async def voice_say_line(line):
-        if not cfg.get("read_only"):
-            await robot_say(line, interrupt=True)            # cut in on the robot assistant's own answer
+        if cfg.get("read_only"):
+            raise RuntimeError("read-only mode is on")
+        await robot_say(line, interrupt=True)                # cut in on the robot assistant's own answer
 
     def voice_log(text, took, secs, r):
+        """Only utterances the robot answered come here (voicecmd.VoiceAgent): the rest is counted, not kept."""
         log_transcript("voice", text, took, secs, {"action": r["action"], "match": r.get("match")})
         log.add("INFO", f'Voice command: "{text[:80]}" - {r["action"]}')
 
     agent = app.state.voice_agent = VoiceAgent(
-        voice_transcribe, voice_say_line, guide_problem, voice_guide,
+        voice_stt, voice_say_line, guide_problem, voice_guide,
         lambda: helper.phrases_for(robot.working, room_names(robot.working)) if robot.working else {}, helper.reply, voice_log,
-        walking=nav.busy, speech=getattr(asr, "speech_seconds", None), agibot=agibot_heard, trigger="intent")
+        walking=lambda: nav.busy() or active_trip() is not None, speech=getattr(asr, "speech_seconds", None),
+        agibot=agibot_heard)
+    app.state.note_agibot = note_agibot  # tests feed it speech-status messages
 
     def assistant_live():
         d = agent.dialog
@@ -1121,61 +1234,104 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
                                   "greet": dict(greet_status, greeted_hour=sum(1 for t in greet_status["greeted"] if time.time() - t < 3600),
                                                 last_greet=(greet_status["greeted"] or [None])[-1], rules=greeter.config()),
                                   "walking": nav.busy(),
+                                  "recent": list(agent.recent)[-15:],      # what became of each utterance (no words)
+                                  # which mic, its layout and levels: built-in 4 + 2, or external 1 + 1 (AimDK docs)
+                                  "mic": app.state.voice_ear.stats() | {
+                                      "source": vc_status["mic_source"],
+                                      "audio_age": round(time.time() - vc_status["audio_at"], 1) if vc_status["audio_at"] else None},
                                   "waiting_s": round(max(0.0, CONFIRM_S - (time.time() - d.since)), 1) if d.state == "confirming" else None}
 
     async def voice_loop():
-        """While the Voice commands switch is on and the bridge is live: the robot's microphones on a connection of their
-        own -> MicEar -> utterances -> the agent, one at a time and in order (voicecmd.py). AgiBot's own audio and speech
-        on the same connection only say when its assistant is in a conversation (after "lingxi lingxi")."""
-        queue = asyncio.Queue()
+        """While the Voice commands switch is on, the X2 is selected and the bridge is live: the robot's microphones on
+        a connection of their own -> MicEar -> utterances -> the agent, one at a time and in order (voicecmd.py).
+        AgiBot's own audio and speech on the same connection only say when its assistant is in a conversation."""
+        queue = asyncio.Queue()             # ("whole", utterance) or ("partial", utterance so far, its MicEar)
+        partial = {"pending": False, "at": 0.0}
+
+        def stop_listening():
+            """Switched off (or the bridge gone): nothing queued is acted on, and no question is still waiting."""
+            while not queue.empty():
+                queue.get_nowait()
+            if agent.dialog.state != "idle":
+                agent.dialog.reset()
 
         async def worker():
             while True:
-                u = await queue.get()
+                kind, u, *ear = await queue.get()
+                if not wanted():                             # said before the switch went off: not acted on
+                    stop_listening()
+                    continue
+                if kind == "partial":                        # a look at an answer still being spoken
+                    partial["pending"] = False
+                    try:
+                        if agent.dialog.state == "confirming" and await agent.check_partial(u) is not None:
+                            ear[0].drop()                    # answered: the rest of that utterance isn't needed
+                    except Exception as exc:  # noqa: BLE001 - the whole utterance still comes
+                        vc_status["failed"] = f"{exc.__class__.__name__}: {exc}"
+                    continue
                 while queue.qsize() > 3 and agent.dialog.state == "idle":      # fallen behind (CPU): the newest count
                     agent.skipped["noise"] += 1
-                    u = queue.get_nowait()
+                    kind, u, *ear = queue.get_nowait()
+                    if kind == "partial":
+                        partial["pending"] = False
+                if kind == "partial":
+                    continue
                 try:
                     await agent.handle(u)
-                except Exception as exc:  # noqa: BLE001 - keep listening
-                    vc_status["detail"] = f"last utterance failed: {exc.__class__.__name__}: {exc}"
+                    vc_status["failed"] = ""
+                except Exception as exc:  # noqa: BLE001 - keep listening; the Assistant page shows why
+                    vc_status["failed"] = f"{exc.__class__.__name__}: {exc}"
                     log.add("FAILED", f"Voice command: {exc.__class__.__name__}: {exc}")
 
         def on_message(topic, msg, now):
+            if topic == MIC_SOURCE:                          # the robot switched mics (built-in <-> external)
+                got = mic_source_of(msg)
+                if got and got != vc_status["mic_source"]:
+                    log.add("INFO", f"The robot now listens with its {got} microphone")
+                vc_status["mic_source"] = got or vc_status["mic_source"]
+                return
             if topic == MIC_TOPIC:
                 (_, _, raw), fmt = mic_piece(msg, now)
-                for u in vc_ear.feed(now, raw, fmt["channels"], fmt["mics"]):
+                vc_status["audio_at"] = now
+                ear = app.state.voice_ear
+                answer = agent.dialog.state == "confirming"
+                ear.end_frames, ear.max_s = (EAR_END_ANSWER, EAR_MAX_ANSWER_S) if answer else (EAR_END, EAR_MAX_S)
+                for u in ear.feed(now, raw, fmt["channels"], fmt["mics"], fmt["rate"]):
                     vc_status["heard_at"] = now
-                    queue.put_nowait(u)
+                    queue.put_nowait(("whole", u))
+                # waiting for yes / no: look at the answer before it ends - at once when it is "ใช่", however much
+                # others talk around it (on the GPU only: a CPU pass takes ~3 s)
+                if (answer and not partial["pending"] and now - partial["at"] >= PARTIAL_EVERY_S
+                        and getattr(asr, "device", "CPU") == "GPU"):
+                    u = ear.partial()
+                    if u is not None:
+                        partial.update(pending=True, at=now)
+                        queue.put_nowait(("partial", u, ear))
                 return
-            if topic == TTS_STATUS and (str(msg.get("trace_id", "")).startswith("x2c-")
-                                        or int((msg.get("tts_status") or {}).get("value", 0)) not in (1, 2)):
-                return                                       # the console's own lines, or speech ending
-            if vc_bursts and now - vc_bursts[-1][1] < 1.5:   # AgiBot hearing someone, or answering
-                vc_bursts[-1][1] = now
-            else:
-                vc_bursts.append([now, now])
-                del vc_bursts[:-50]
-            vc_status["agibot_at"] = now
+            note_agibot(topic, msg, now)
 
         def on_idle(now):
             agent.tick(now)
 
         def wanted():
-            return helper.config()["voice"] and robot.bridge.status == "live" and not cfg.get("read_only")
+            return (helper.config()["voice"] and x2_selected() and robot.bridge.status == "live"
+                    and not cfg.get("read_only"))
 
         w, warmed = asyncio.create_task(worker()), False
         try:
             while True:
                 if not wanted():
+                    stop_listening()
                     on = helper.config()["voice"]
                     vc_status.update(state="off" if not on else "waiting", detail="" if not on else (
+                        "the D1 EDU is selected" if not x2_selected() else
                         "read-only mode is on (Settings)" if cfg.get("read_only") else "waiting for the robot's bridge"))
                     on_idle(time.time())
                     await asyncio.sleep(1.0)
                     continue
                 if not asr_module.installed():
-                    vc_status.update(state="error", detail="speech-to-text isn't installed on this PC (pip install -r requirements.txt)")
+                    vc_status.update(state="error", detail="speech-to-text isn't installed on this PC - run "
+                                     "Start-AgiBot-Console.bat again (it installs requirements.txt)")
                     await asyncio.sleep(5.0)
                     continue
                 if not warmed:                                   # load the speech model now, not on the first visitor
@@ -1188,9 +1344,13 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
                     except Exception as exc:  # noqa: BLE001 - it loads again on first use
                         log.add("FAILED", f"Voice commands: loading speech-to-text: {exc.__class__.__name__}: {exc}")
                 vc_status.update(state="listening", detail="")
+                app.state.voice_ear = MicEar()                   # half an utterance from before a reconnect is dropped
+                t = asyncio.create_task(read_mic_source())
+                running.add(t)
+                t.add_done_callback(running.discard)
                 try:
-                    await stream_topics(cfg["bridge_url"], (MIC_TOPIC, ROBOT_AUDIO, TTS_STATUS), on_message, wanted,
-                                        on_idle=on_idle, required=MIC_TOPIC)
+                    await stream_topics(cfg["bridge_url"], (MIC_TOPIC, ROBOT_AUDIO, TTS_STATUS, MIC_SOURCE), on_message,
+                                        wanted, on_idle=on_idle, required=MIC_TOPIC)
                 except Exception as exc:  # noqa: BLE001 - try again shortly
                     vc_status.update(state="error", detail=(
                         "the bridge doesn't offer the robot's microphones - start it with the robot's message types"
@@ -1208,14 +1368,22 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
     GESTURE_EVERY_S = 600.0             # a bow or wave at most this often: the robot's joints and battery
     face_det = {"det": None}
 
-    def greet_busy():
-        """Why not greet now ("" when free): guiding, talking with a visitor, speaking, AgiBot in a conversation."""
+    GUIDED_QUIET_S = 60.0               # after a trip ends: the visitor just guided is standing there - no "welcome"
+
+    def greet_busy(speaking_ok=False):
+        """Why not greet now ("" when free): guiding, just guided someone, talking with a visitor, speaking, AgiBot in
+        a conversation, the D1 selected. speaking_ok: the robot's own greeting line may still be playing."""
         now = time.time()
-        if nav.busy():
+        if not x2_selected():
+            return "the D1 EDU is selected"
+        if nav.busy() or active_trip() or robot.nav_state in ("RUNNING", "PAUSED"):
             return "guiding a visitor"
+        ended = (nav.job or {}).get("ended")
+        if ended and now - ended < GUIDED_QUIET_S:
+            return "just guided a visitor"
         if agent.dialog.state == "confirming":
             return "talking with a visitor"
-        if now < agent.speaking_until:
+        if not speaking_ok and now < agent.speaking_until:
             return "speaking"
         if vc_bursts and now - vc_bursts[-1][1] < 15:
             return "AgiBot's assistant is in a conversation"
@@ -1236,10 +1404,28 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
             line = helper.reply("greet_colour").replace("{colour}", colour) if colour else helper.reply("greet")
             greet_status["greeted"] = (greet_status["greeted"] + [now])[-200:]
             greet_status["last_line"] = line
-            log.add("INFO", f"Greeting a visitor (close, looking at the robot, stayed): {line}")
-            await agent.say_text(line)                       # the robot's voice; the mics take its echo for the robot
+            agent.spoke(line)                                # the mics take its echo for the robot
+            try:                                             # queued behind other speech, not cutting it off; the log
+                await robot_say(line, interrupt=False,       # says a visitor was greeted, not what they wore
+                                log_as="greeting a visitor" + (" (shirt colour)" if colour else ""))
+            except ApiError as exc:
+                greet_status["gesture_note"] = f"the greeting wasn't said: {exc.message}"
+                return d
             await greet_gesture(c["greet_gesture"], now)
         return d
+
+    def gesture_problem(kind):
+        """Why not bow / wave now ("" when it may): checked right before the command, after the greeting line."""
+        snap = robot.live.snapshot()
+        mode = snap.get("mode")
+        if cfg.get("read_only"):
+            return "read-only mode is on"
+        if snap.get("status") != "online" or time.time() - (snap.get("last_at") or 0) > 10:
+            return "the robot's live state (MQTT) isn't coming in, so its motion mode is unknown"
+        if mode != "STAND_DEFAULT":
+            return f"the robot is in {mode or 'an unknown mode'}, not Stable Stand"
+        why = greet_busy(speaking_ok=True)
+        return f"not now: {why}" if why else ""
 
     async def greet_gesture(kind, now):
         """The bow (or gentle wave) with a greeting: AimDK preset motion 3001 / 3007, area 11 - only in Stable Stand
@@ -1247,10 +1433,10 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
         pm = GESTURES.get(kind)
         if not pm or cfg.get("read_only"):
             return None
-        mode = robot.live.snapshot().get("mode")
         last = (greet_status["gestured"] or [-1e9])[-1]
-        if mode != "STAND_DEFAULT":
-            greet_status["gesture_note"] = f"no {kind}: the robot is in {mode or 'an unknown mode'}, not Stable Stand"
+        why = gesture_problem(kind)
+        if why:
+            greet_status["gesture_note"] = f"no {kind}: {why}"
             return None
         if now - last < GESTURE_EVERY_S:
             greet_status["gesture_note"] = f"no {kind}: the last one was {now - last:.0f} s ago (at most every {GESTURE_EVERY_S / 60:.0f} min)"
@@ -1294,16 +1480,21 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
         latest = {"jpeg": None, "at": 0.0}
 
         def on_message(t, msg, now):
+            if t != topic:                                   # AgiBot's audio / speech: its assistant's conversation
+                note_agibot(t, msg, now)
+                return
             latest["jpeg"], latest["at"] = msg.get("data"), now
             greet_status["frames"] += 1
 
         def wanted():
-            return helper.config()["greet"] and robot.bridge.status == "live" and not cfg.get("read_only")
+            return (helper.config()["greet"] and x2_selected() and robot.bridge.status == "live"
+                    and not cfg.get("read_only"))
 
         while True:
             if not wanted():
                 on = helper.config()["greet"]
                 greet_status.update(state="off" if not on else "waiting", detail="" if not on else (
+                    "the D1 EDU is selected" if not x2_selected() else
                     "read-only mode is on (Settings)" if cfg.get("read_only") else "waiting for the robot's bridge"))
                 await asyncio.sleep(1.0)
                 continue
@@ -1324,7 +1515,8 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
                     await asyncio.sleep(10.0)
                     continue
             greet_status.update(state="watching", detail="")
-            stream = asyncio.create_task(stream_topics(cfg["bridge_url"], (topic,), on_message, wanted, required=topic))
+            stream = asyncio.create_task(stream_topics(cfg["bridge_url"], (topic, TTS_STATUS, ROBOT_AUDIO), on_message,
+                                                       wanted, required=topic))
             try:
                 seen = 0.0
                 while not stream.done():
@@ -1342,14 +1534,19 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
                 stream.cancel()
 
     async def trip_speech_loop():
-        """Speak during trips switch: the go / during / arrive / busy lines as a trip goes (voicecmd.TripSpeech)."""
+        """Speak during trips switch: the go / during / arrive / busy lines as a trip goes (voicecmd.TripSpeech). A trip
+        a voice command started says "busy" when it fails even with the switch off: the visitor was told to follow."""
         speech = TripSpeech()
         while True:
             await asyncio.sleep(0.5)
             try:
-                due = speech.update(nav.job, time.time())        # followed even when off: no old lines when turned on
-                if due and helper.config()["speak"] and not cfg.get("read_only") and robot.bridge.status == "live":
-                    for key, room in due:
+                job = nav.job
+                due = speech.update(job, time.time())            # followed even when off: no old lines when turned on
+                if not due or cfg.get("read_only") or robot.bridge.status != "live" or not x2_selected():
+                    continue
+                speak = helper.config()["speak"]
+                for key, room in due:
+                    if speak or (key == "busy" and (job or {}).get("by_voice")):
                         await agent.say_key(key, room)
             except Exception as exc:  # noqa: BLE001 - never stop following trips
                 log.add("FAILED", f"Trip speech: {exc.__class__.__name__}: {exc}")
@@ -1410,17 +1607,15 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
             voice.update(state="transcribing", level=s["level"], mic=s["mic"], recorded=mic_secs, audio=True,
                          lost={"chunks": s["lost"], "of": got, "pct": round(100 * s["lost"] / got, 1) if got else 0.0},
                          robot_msgs=len(robot_msgs), versions=[dict(v) for v, _ in vers])
-            names = room_names(robot.working) if robot.working else []
-            hints = stt_hints(names)                               # Thai or English: the wake word, rooms shortest first
             first, x = vers[0]
-            async with asr_lock:
-                text, took = await asyncio.to_thread(asr.transcribe, x, hints=hints)
+            async with asr_lock:                                   # the same fast Thai pass as the live voice commands
+                text, took = (await asyncio.to_thread(asr.transcribe_command, x))[:2]
             first.update(heard=text, took=took, wake=heard_wake(text), pending=False, language=getattr(asr, "last_language", "th"))
-            answer = helper.answer(text, robot.working, names) if text and robot.working else None
+            answer = await asyncio.to_thread(live_answer, text) if text and robot.working else None
             log_transcript("robot", text, took, first["secs"], answer, s["level"])
             voice.update(state="done", heard=text, took=took, wake=heard_wake(text), answer=answer, ended=time.time(),
                          comparing=len(vers) > 1, versions=[dict(v) for v, _ in vers])
-            log.add("OK", f"listening test heard: {text[:80]!r}" if text else "listening test: nothing heard")
+            log.add("OK", "listening test: speech heard (shown on the Assistant page)" if text else "listening test: nothing heard")
         except Exception as exc:  # noqa: BLE001 - shown on the page
             voice.update(state="error", error=str(exc) or exc.__class__.__name__, ended=time.time(), comparing=False)
             return
@@ -1429,7 +1624,7 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
         for v, x in vers[1:]:                                       # the same words through the other versions
             try:
                 async with asr_lock:
-                    text, took = await asyncio.to_thread(asr.transcribe, x, hints=hints)
+                    text, took = (await asyncio.to_thread(asr.transcribe_command, x))[:2]
                 v.update(heard=text, took=took, wake=heard_wake(text), pending=False, language=getattr(asr, "last_language", "th"))
             except Exception as exc:  # noqa: BLE001 - shown next to that version
                 v.update(error=str(exc) or exc.__class__.__name__, pending=False)
@@ -1438,8 +1633,8 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
 
     @app.post("/api/voice/listen")
     async def voice_listen(request: Request):
-        """Record the robot's microphones for a few seconds, turn the speech into Thai text on this PC, and show which
-        room it would lead to. A test only: nothing is sent to the robot, no trip starts."""
+        """Record the robot's microphones for a few seconds, turn the speech into text on this PC the way the live
+        voice commands do, and show what the robot would do. A test only: nothing is sent to the robot, no trip starts."""
         d = await body_of(request)
         try:
             secs = max(2.0, min(15.0, float(d.get("seconds") or 6)))
@@ -1450,19 +1645,21 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
         if robot.bridge.ws is None:
             raise ApiError(502, "Camera bridge: not connected - the microphones come through it (start it from the Joints page)")
         if not asr_module.installed():
-            raise ApiError(400, "Thai speech-to-text isn't installed on this PC: pip install -r requirements.txt")
+            raise ApiError(400, NO_STT)
         voice.clear()
         voice.update(state="recording", started=time.time(), seconds=secs)
-        asyncio.create_task(run_listen(secs))
+        t = asyncio.create_task(run_listen(secs))
+        running.add(t)                                      # kept referenced until it ends
+        t.add_done_callback(running.discard)
         return ok(f"Listening for {secs:.0f} s - speak to the robot", seconds=secs)
 
     @app.post("/api/voice/transcribe")
-    async def voice_transcribe(request: Request):
-        """Speech from this PC's microphone (recorded by the browser, sent as the raw audio file) -> Thai text, the
-        wake word and the room it would lead to, set up as the robot's listening test. Nothing is sent to the robot."""
+    async def voice_transcribe_pc(request: Request):
+        """Speech from this PC's microphone (recorded by the browser, sent as the raw audio file) -> text and what the
+        robot would do, the way the live voice commands hear it. Nothing is sent to the robot."""
         import numpy as np
         if not asr_module.installed():
-            raise ApiError(400, "Thai speech-to-text isn't installed on this PC: pip install -r requirements.txt")
+            raise ApiError(400, NO_STT)
         data = await request.body()
         if not data:
             raise ApiError(400, "No sound came from the microphone")
@@ -1477,34 +1674,16 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
             raise ApiError(400, "The recording was empty - check the microphone")
         level = round(20 * math.log10(max(float(np.sqrt(np.mean(audio * audio))), 1e-6)), 1)
         write_wav(config.DATA_DIR / "voice" / VOICE_FILES["pc"], audio, 16000)
-        names = room_names(robot.working) if robot.working else []
-        async with asr_lock:
-            text, took = await asyncio.to_thread(asr.transcribe, audio, hints=stt_hints(names))
-        answer = helper.answer(text, robot.working, names) if text and robot.working else None
-        log.add("OK", f"PC mic heard: {text[:80]!r}" if text else "PC mic: nothing heard")
+        async with asr_lock:                                # the same fast Thai pass as the live voice commands
+            text, took = (await asyncio.to_thread(asr.transcribe_command, audio))[:2]
+        answer = await asyncio.to_thread(live_answer, text) if text and robot.working else None
+        log.add("OK", "PC mic test: speech heard (shown on the Assistant page)" if text else "PC mic test: nothing heard")
         return ok("Transcribed", **log_transcript("pc", text, took, secs, answer, level))
 
     @app.delete("/api/voice/transcript")
     def voice_transcript_clear():
         transcript.clear()
         return ok("Transcript cleared")
-
-    # ---------------------------------------------------- face greeting (structure only; nothing sent to the robot)
-    ranker, greet_rules = CameraRanker(), Greeter()
-
-    @app.get("/api/greeter")
-    def greeter_get(watch: int = 0):
-        """Which of the 5 head cameras face greeting would rely on - from the frames the bridge brings - and the
-        greeting rules. watch=1 keeps the cameras subscribed, as the Sensors page does. Greets nobody (not built yet)."""
-        b = robot.bridge
-        if watch:
-            b.camera_wanted_until = time.time() + CAMERA_HOLD
-        for name, (data, t) in list(b.frames.items()):
-            ranker.add_frame(name, data, t)
-        now = time.time()
-        chosen = ranker.choose(now)
-        return {"chosen": chosen, "cameras": ranker.ranking(now), "rules": greet_rules.config(),
-                "detector": (face_det["det"] or FaceDetector()).name, "bridge": b.status, "connected": b.ws is not None}
 
     @app.get("/api/voice/{name}.wav")
     def voice_wav(name: str):
@@ -1544,7 +1723,7 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
             raise ApiError(404, "Not found")
         index = WEB_DIST / "index.html"
         if not index.exists():
-            return HTMLResponse("<h2>X2 Reception Console</h2><p>The web UI is not built. Run <code>npm run build</code> "
+            return HTMLResponse("<h2>AgiBot Console</h2><p>The web UI is not built. Run <code>npm run build</code> "
                                 "in <code>web/</code> (needs Node.js).</p>",
                                 status_code=503)
         target = (WEB_DIST / path).resolve()

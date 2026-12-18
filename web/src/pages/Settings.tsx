@@ -1,5 +1,5 @@
 import { Save, Volume2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { getJSON, send, type Settings as S } from "../api";
 import { BridgeCommands, CopyBlock, SOC0 } from "../components/BridgeCommands";
 import { Alert, Button, Card, CardHeader, Input, Label, PageHeader, Segmented, Toggle } from "../components/ui";
@@ -75,25 +75,49 @@ const FIELDS: { key: keyof S; label: string; hint: string; num?: boolean }[] = [
   { key: "pnc_port", label: "Navigation API port", hint: "PncService", num: true },
   { key: "loc_state", label: "Localization state (IP:PORT)", hint: "SLAMLocalizationService on SOC0" },
   { key: "mqtt", label: "Robot MQTT (IP:PORT)", hint: "Live state - subscribe only" },
-  { key: "bridge_url", label: "Foxglove bridge URL", hint: "Empty = off. Cameras and LiDAR only" },
+  {
+    key: "bridge_url",
+    label: "Foxglove bridge URL",
+    hint: "Cameras, LiDAR, joints, speaker volume, voice commands, robot speech, greeting, gestures and relocalize-from-pose all go through it. Empty = all of those off.",
+  },
 ];
+
+/** The robot addresses: the top bar's LAN / AP switch changes these on the console without this page. */
+const ADDRESS_KEYS = ["api_host", "map_port", "pnc_port", "loc_state", "mqtt", "bridge_url"] as const;
+/** Everything this page can change (version and data_dir are only shown). */
+const EDITABLE: (keyof S)[] = ["read_only", "planner", "plan_inflate_m", "plan_via_max_m", ...ADDRESS_KEYS];
 
 export function Settings() {
   const { state, notify, refresh } = useApp();
   const [s, setS] = useState<S | null>(null);
+  // the settings as the console last reported them: Save sends only the fields changed since, so an address this form
+  // still shows from before a LAN / AP switch in the top bar can't switch the link back
+  const [base, setBase] = useState<S | null>(null);
   const pcWifi = state?.pc_wifi;
+  const link = state?.link;
   const [busy, setBusy] = useState(false);
+  /** all=false: refresh only the address fields of the form (other edits not saved yet stay); all=true: everything. */
+  const load = useCallback(
+    (all: boolean) =>
+      getJSON<S>("/api/settings").then((fresh) => {
+        setBase(fresh);
+        setS((cur) => (cur && !all ? { ...cur, ...Object.fromEntries(ADDRESS_KEYS.map((k) => [k, fresh[k]])) } : fresh));
+      }),
+    [],
+  );
   useEffect(() => {
-    getJSON<S>("/api/settings").then(setS).catch((e) => notify("error", errorToast(e, "Couldn't load the settings")));
-  }, [notify]);
+    load(false).catch((e) => notify("error", errorToast(e, "Couldn't load the settings")));
+  }, [load, link, notify]);         // again whenever the link changes (the top bar's LAN / AP switch)
   if (!s) return <PageHeader title="Settings" />;
 
+  const changed = base ? EDITABLE.filter((k) => String(s[k]) !== String(base[k])) : [];
   const save = async () => {
     setBusy(true);
     try {
-      const r = await send("POST", "/api/settings", s);
+      const r = await send("POST", "/api/settings", Object.fromEntries(changed.map((k) => [k, s[k]])));
       notify("success", { title: r.message, reason: "Robot addresses apply within a few seconds - no restart needed." });
       refresh();
+      await load(true).catch(() => {});
     } catch (e) {
       notify("error", errorToast(e, "Couldn't save the settings"));
     }
@@ -194,14 +218,16 @@ export function Settings() {
                 <div>
                   <p className="mb-2">
                     <b className="text-gray-800 dark:text-white/90">2.</b> Nothing else to start: the navigation board (maps, relocalization, navigation) is on the
-                    robot Wi-Fi too, at <b>192.168.88.138</b>. Only if it does not answer there (its address changed, or the hotspot keeps devices apart): open this
-                    tunnel, keep the window open, type the robot password, and set the API host to 127.0.0.1.
+                    robot Wi-Fi too - at <b>192.168.88.138</b> on the robot we tested (yours may differ). Only if it does not answer there (its address is
+                    different, or the hotspot keeps devices apart): open this tunnel, keep the window open, type the robot password, and set the API host to
+                    127.0.0.1.
                   </p>
                   <CopyBlock text={TUNNEL} />
                 </div>
                 <div>
                   <p className="mb-2">
-                    <b className="text-gray-800 dark:text-white/90">3.</b> Bridge (cameras, LiDAR, joints, speaker): start it once after the robot is switched on.
+                    <b className="text-gray-800 dark:text-white/90">3.</b> Bridge (cameras, LiDAR, joints, speaker, voice commands, robot speech, greeting):
+                    start it once after the robot is switched on.
                     The same bridge also answers on the LAN, so there's nothing to restart when you switch.
                   </p>
                   <BridgeCommands host={SOC0.wifi} />
@@ -227,8 +253,13 @@ export function Settings() {
                 </div>
               ))}
             </div>
-            <div className="mt-8 flex justify-end">
-              <Button onClick={save} disabled={busy}>
+            <div className="mt-8 flex items-center justify-end gap-3">
+              {changed.length > 0 && (
+                <span className="text-theme-xs text-warning-600 dark:text-warning-500">
+                  Not saved yet: {changed.length} change{changed.length === 1 ? "" : "s"}
+                </span>
+              )}
+              <Button onClick={save} disabled={busy || changed.length === 0} title={changed.length ? undefined : "Nothing changed"}>
                 <Save className="h-4 w-4" /> Save settings
               </Button>
             </div>

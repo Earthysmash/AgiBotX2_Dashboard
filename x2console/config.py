@@ -1,5 +1,6 @@
 """Settings with safe defaults for the X2 on its LAN. Stored in data/config.json next to the app."""
 import json
+import os
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent.parent
@@ -13,7 +14,10 @@ DEFAULTS = {
     "pnc_port": 53176,                # PncService (navigation)
     "loc_state": "10.0.1.40:51057",   # SLAMLocalizationService (SOC0)
     "mqtt": "10.0.1.40:1883",         # robot MQTT broker (we only subscribe)
-    "bridge_url": "ws://10.0.1.40:8765",  # optional Foxglove bridge (cameras / LiDAR), run on soc0: also on the robot's Wi-Fi
+    # foxglove_bridge on soc0 (also reachable on the robot's Wi-Fi): cameras, LiDAR, the robot's SLAM pose and planned
+    # routes, joints, microphones and speech status; the robot's speech, speaker volume and greeting gesture
+    # (allow-listed service calls) and the relocalization pose. Optional: see bridge.py
+    "bridge_url": "ws://10.0.1.40:8765",
     # Route planning: "console" = A* on the PC, via-points sent one by one; "robot" = goal sent straight to the robot
     "planner": "console",
     "plan_inflate_m": 0.45,           # keep the route this far from walls (X2 footprint radius ~0.39 m + margin)
@@ -30,9 +34,11 @@ DEFAULTS = {
     "d1_python": "",                              # empty = the system Python that has Flask/OpenCV/ultralytics
     "d1_ssh": "firefly@192.168.234.1",
     # Safety
-    "read_only": False,               # True blocks every command that changes the robot
+    "read_only": False,               # True blocks every command that changes the robot (STOP still works)
     "port": 8780,
 }
+# Keys starting with "_" live only in memory, never in the file. run.py --read-only (this session only) sets
+# "_read_only_session" and keeps the file's own value in "_read_only_saved", which save() writes instead.
 
 
 def load():
@@ -44,6 +50,21 @@ def load():
     return cfg
 
 
+def read_only_session(cfg):
+    """run.py --read-only: read-only for this session, while config.json keeps its own setting."""
+    cfg["_read_only_saved"] = bool(cfg.get("read_only", DEFAULTS["read_only"]))
+    cfg["_read_only_session"] = True
+    cfg["read_only"] = True
+    return cfg
+
+
 def save(cfg):
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    CONFIG_PATH.write_text(json.dumps({k: cfg[k] for k in DEFAULTS}, indent=2), encoding="utf-8")
+    """Write the settings (DEFAULTS' keys only) to config.json in one step: a temporary file, then replace - a crash
+    halfway leaves the old file whole."""
+    out = {k: cfg.get(k, v) for k, v in DEFAULTS.items()}
+    if cfg.get("_read_only_session"):                  # --read-only lasts this session only
+        out["read_only"] = bool(cfg.get("_read_only_saved", DEFAULTS["read_only"]))
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
+    tmp.write_text(json.dumps(out, indent=2), encoding="utf-8")
+    os.replace(tmp, CONFIG_PATH)

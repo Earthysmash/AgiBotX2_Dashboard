@@ -18,6 +18,8 @@ export type Pose2 = { x: number; y: number; yaw: number };
 export type RelocScan = {
   bridge: string; points: [number, number][]; scan_age: number | null; lidar_empty: boolean;
   slam: (Pose2 & { age: number }) | null; match: ScanMatch | null;
+  /** where the robot was when this sweep arrived: its points belong there (the robot may have moved since) */
+  scan_pose?: Pose2 | null;
 };
 export type MatchResult = Pose2 & { score: number; on: number; points: number };
 /** saved: shown from this PC's copy (the robot's map service could not give it) */
@@ -116,7 +118,6 @@ export type Settings = {
   version: string; data_dir: string;
 };
 
-export const rad = (deg: number) => (deg * Math.PI) / 180;
 /** radians -> degrees in -180..180 */
 export const deg = (r: number) => {
   let d = Math.round((r * 180) / Math.PI) % 360;

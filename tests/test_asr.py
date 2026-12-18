@@ -74,5 +74,35 @@ check("voice commands: one greedy pass of the Thai model, no language check, no 
       and q == {"logprob": -0.2, "no_speech": 0.05} and a.last_model == asr.THAI_MODEL, f"{text} {kw} {q}")
 (tmp / f"faster-whisper-{asr.THAI_MODEL}" / "model.bin").unlink()
 check("...OpenAI's model when the Thai one isn't on this PC", a.transcribe_command([0.0])[0] == "openai:th")
+
+# a model that fails to load is not tried again on every utterance (no internet: the 1.6 GB download, each time)
+import faster_whisper.utils as fwu  # noqa: E402
+tries = []
+real_download = fwu.download_model
+
+
+def offline(*args, **kw):
+    tries.append(1)
+    raise OSError("no internet")
+
+
+fwu.download_model = offline
+b = asr.Asr(Path(tempfile.mkdtemp()))
+for _ in range(3):
+    try:
+        b._load()
+    except Exception:  # noqa: BLE001
+        pass
+fwu.download_model = real_download
+check("a failed model load waits before trying again (one download try for three utterances)",
+      len(tries) == 1 and b.state == "error" and "no internet" in b.error, f"{len(tries)} {b.error}")
+c = asr.Asr(tmp)
+(tmp / f"faster-whisper-{asr.THAI_MODEL}" / "model.bin").write_bytes(b"not a model")
+try:
+    c._load_thai()
+except Exception:  # noqa: BLE001
+    pass
+check("a broken Thai model folder isn't reported as ready", c.info()["thai_model"] == "" and c.info()["thai_error"],
+      str(c.info()))
 print(f"\n{sum(RESULTS)}/{len(RESULTS)} passed")
 sys.exit(0 if all(RESULTS) else 1)

@@ -1,16 +1,12 @@
-"""Offline test of the face-greeting structure (x2console/greeter.py): which of the 5 head cameras to rely on, and
-the greeting rules. Made-up camera frames and faces; no robot, no face detector.
+"""Offline test of face greeting (x2console/greeter.py): the greeting rules, face boxes to distance and facing, and
+the colour of a visitor's top. Made-up faces and pictures; no robot.
 Run: .venv\\Scripts\\python.exe tests\\test_greeter.py"""
-import io
-import random
 import sys
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from PIL import Image, ImageDraw, ImageFilter  # noqa: E402
-
 from x2console import greeter as g  # noqa: E402
 
 RESULTS = []
@@ -20,98 +16,6 @@ def check(name, cond, extra=""):
     RESULTS.append(bool(cond))
     print(("PASS " if cond else "FAIL ") + name + (f"  {extra}" if extra else ""))
 
-
-rnd = random.Random(3)
-base = Image.new("RGB", (640, 480), (110, 120, 130))
-d = ImageDraw.Draw(base)
-for _ in range(60):                                      # a busy, colourful, sharp scene
-    x, y = rnd.randrange(600), rnd.randrange(440)
-    d.rectangle([x, y, x + rnd.randrange(10, 80), y + rnd.randrange(10, 80)],
-                fill=(rnd.randrange(40, 230), rnd.randrange(40, 230), rnd.randrange(40, 230)))
-
-
-def jpeg(img):
-    b = io.BytesIO()
-    img.save(b, "JPEG", quality=85)
-    return b.getvalue()
-
-
-GOOD = jpeg(base)
-DARK = jpeg(base.point(lambda v: v // 10))
-DIM = jpeg(base.point(lambda v: v * 4 // 10))
-GREY = jpeg(base.convert("L").convert("RGB"))
-BLUR = jpeg(base.filter(ImageFilter.GaussianBlur(10)))
-SMALL = jpeg(base.resize((320, 240)))
-
-q = {k: g.picture_quality(v) for k, v in (("good", GOOD), ("dark", DARK), ("grey", GREY), ("blur", BLUR), ("small", SMALL))}
-f = {k: g.quality_factor(v) for k, v in q.items()}
-check("picture measurements: dark, grey, blurred and small pictures all score below a good one",
-      f["good"] > max(f["dark"], f["grey"], f["blur"], f["small"]) and f["dark"] < 0.1 and not q["grey"]["colour"] and q["good"]["colour"],
-      str(f))
-
-T0 = 1_000_000.0
-
-
-def feed(r, t0, t1, frames):
-    """frames: {camera: jpeg or None (not sending)}, one frame a second from t0 to t1."""
-    t = t0
-    while t < t1:
-        for name, data in frames.items():
-            if data is not None:
-                r.add_frame(name, data, t)
-        t += 1.0
-
-
-# the ranking mechanics on a fixed table (the real priors changed on 2026-12-16: the RGB-D camera looks at the floor)
-MECH = {**g.CAMERA_INFO, "Head front (RGB-D)": {**g.CAMERA_INFO["Head front (RGB-D)"], "prior": 1.0},
-        "Head centre": {**g.CAMERA_INFO["Head centre"], "prior": 0.9}}
-r = g.CameraRanker(MECH)
-check("no frames yet: nothing to rely on", r.choose(T0) is None and all(x["why"] == "no frames yet" for x in r.ranking(T0)))
-ALL = {name: GOOD for name in g.CAMERA_INFO}
-real = g.CameraRanker()
-feed(real, T0, T0 + 10, ALL)
-check("the real table: all sending good pictures, the eye-height head-centre camera is relied on (the RGB-D one looks at the floor)",
-      real.choose(T0 + 10) == "Head centre" and real.ranking(T0 + 10)[0]["camera"] == "Head centre")
-feed(r, T0, T0 + 10, ALL)
-order = [x["camera"] for x in r.ranking(T0 + 10)]
-check("all 5 cameras sending good pictures: the front RGB-D first, the rear one last", order[0] == "Head front (RGB-D)"
-      and order[1] == "Head centre" and order[-1] == "Head rear" and r.choose(T0 + 10) == "Head front (RGB-D)", str(order))
-
-frames = dict(ALL, **{"Head front (RGB-D)": DIM})
-feed(r, T0 + 10, T0 + 16, frames)
-rows = {x["camera"]: x for x in r.ranking(T0 + 16)}
-check("the RGB-D picture gets dim but still usable: the choice waits before moving (no flip-flopping)",
-      r.ranking(T0 + 16)[0]["camera"] == "Head centre" and r.choose(T0 + 16) == "Head front (RGB-D)"
-      and "too dark" in rows["Head front (RGB-D)"]["why"], rows["Head front (RGB-D)"]["why"])
-feed(r, T0 + 16, T0 + 28, frames)
-check("...and moves to the head centre camera once that has stayed clearly better", r.choose(T0 + 28) == "Head centre")
-rb = g.CameraRanker(MECH)
-feed(rb, T0, T0 + 10, ALL)
-rb.choose(T0 + 10)
-feed(rb, T0 + 10, T0 + 16, dict(ALL, **{"Head front (RGB-D)": DARK}))
-check("a black (unusable) picture is dropped at once", rb.choose(T0 + 16) == "Head centre")
-
-r2 = g.CameraRanker(MECH)
-feed(r2, T0, T0 + 10, ALL)
-r2.choose(T0 + 10)
-feed(r2, T0 + 10, T0 + 17, dict(ALL, **{"Head front (RGB-D)": None}))
-rows = {x["camera"]: x for x in r2.ranking(T0 + 17)}
-check("the chosen camera stops sending: the choice moves at once",
-      r2.choose(T0 + 17) == "Head centre" and rows["Head front (RGB-D)"]["score"] == 0
-      and rows["Head front (RGB-D)"]["why"] == "stopped sending", rows["Head front (RGB-D)"]["why"])
-
-r3 = g.CameraRanker(MECH)
-feed(r3, T0, T0 + 10, dict(ALL, **{"Stereo left": GREY, "Stereo right": BLUR}))
-rows = {x["camera"]: x for x in r3.ranking(T0 + 10)}
-check("grey and blurred pictures are named as the reason they score lower",
-      "grey" in rows["Stereo left"]["why"] and "blurred" in rows["Stereo right"]["why"]
-      and rows["Stereo left"]["score"] < rows["Head centre"]["score"], f"{rows['Stereo left']['why']} / {rows['Stereo right']['why']}")
-
-for t in range(5):                                       # people in front: only the head centre camera sees them
-    r3.add_faces("Head centre", 2, T0 + 6 + t)
-    r3.add_faces("Head front (RGB-D)", 0, T0 + 6 + t)
-check("while people are around, the camera that actually sees their faces moves up",
-      r3.ranking(T0 + 10)[0]["camera"] == "Head centre", str([(x["camera"], x["score"]) for x in r3.ranking(T0 + 10)][:2]))
 
 # ---- greeting rules
 NOON = time.mktime((2026, 12, 15, 10, 0, 0, 0, 0, -1))
@@ -215,6 +119,33 @@ lost.update([g.Face(near)], NOON)
 first_id = lost.tracks[0].id
 lost.update([g.Face(near)], NOON + 5)
 check("someone who left and came back is a new person (nothing about faces is kept)", lost.tracks[0].id != first_id)
+
+# ---- only people: a robot's face shows no skin colour (robot test 2026-12-16: the greeting greeted a robot)
+import numpy as np  # noqa: E402
+
+
+def patch(rgb, size=120):
+    img = np.zeros((size, size, 3), np.uint8)
+    img[:] = rgb[::-1]                                   # BGR
+    return img
+
+
+SKINS = {"light": (230, 180, 150), "medium": (190, 140, 100), "dark": (120, 85, 60), "very dark": (80, 55, 40)}
+ROBOT = {"white plastic": (230, 230, 230), "dark visor": (20, 20, 20), "blue LED eyes": (40, 160, 255),
+         "grey shell": (128, 128, 128), "orange trim": (255, 140, 0)}
+got = {k: g.skin_share(patch(v), (10, 10, 100, 100)) for k, v in {**SKINS, **ROBOT}.items()}
+check("skin colour: light to very dark skin all count as a person's face", all(got[k] > 0.9 for k in SKINS), str(got))
+check("...a robot's face (plastic, visor, LED screen, trim) doesn't", all(got[k] < 0.05 for k in ROBOT), str(got))
+rb = g.Greeter()
+robot_face = g.Face((0.4, 0.3, 0.12, 0.18), distance_m=1.0, skin=0.01)
+rb.update([robot_face], NOON)
+r2 = rb.update([robot_face], NOON + 2.0)
+check("a robot's face close and 'looking' at the robot for 2 s is never greeted, and the page says why",
+      not r2["greet"] and r2["people"] == 0 and "isn't a person" in r2["reason"], str(r2))
+person = g.Face((0.4, 0.3, 0.12, 0.18), distance_m=1.0, skin=0.6)
+rb.update([person, robot_face], NOON + 10.0)
+r3 = rb.update([person, robot_face], NOON + 12.0)
+check("...while a person next to it is greeted", r3["greet"] and r3["people"] == 1, str(r3))
 
 print(f"\n{sum(RESULTS)}/{len(RESULTS)} passed")
 sys.exit(0 if all(RESULTS) else 1)

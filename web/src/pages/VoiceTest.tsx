@@ -1,16 +1,16 @@
 // Voice test on the Assistant page - no walking. "Speak": the robot says a sentence with its own text-to-speech
 // (PlayTts) and the console follows /interaction/tts_status. "Listen": the console records the robot's microphones
 // for a few seconds, cleans the sound up (voicefx: gaps patched, 4 mics together, noise cut, highs lifted), turns
-// it into Thai text on this PC (Whisper) and shows which room it would lead to. The same words are also run through
-// the sound as it arrived (and AgiBot's own cleaned sound when its assistant was listening), to hear and compare.
-// "This PC's mic": the browser records this PC's microphone and the console transcribes it the same way - for trying
-// the words without the robot. Everything heard goes into the transcript list. Nothing here starts a trip.
-import { AlertTriangle, Bot, CheckCircle2, Ear, Laptop, Loader2, Mic, ScrollText, Square, Trash2, Volume2, XCircle } from "lucide-react";
+// it into text on this PC the way the live voice commands do (the fast Thai pass) and shows what the robot would do -
+// the same rules as live listening. The same words are also run through the sound as it arrived (and AgiBot's own
+// cleaned sound when its assistant was listening), to hear and compare. "This PC's mic": the browser records this PC's
+// microphone and the console transcribes it the same way - for trying the words without the robot. Everything heard
+// goes into the transcript list. Nothing here starts a trip.
+import { AlertTriangle, Bot, Ear, Laptop, Loader2, Mic, ScrollText, Square, Trash2, Volume2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { getJSON, send, upload } from "../api";
 import { Badge, Button, Card, CardHeader, Input, Segmented, type Tone } from "../components/ui";
 import { errorToast, useApp } from "../context";
-import { cx } from "../util";
 
 type Spoken = { text: string; trace_id: string; status: number; state: string; error: string; at: number };
 type Match = { room: string | null; phrase?: string; how?: "exact" | "close"; score?: number; ambiguous?: string[] } | null;
@@ -23,7 +23,7 @@ type Listen = {
 };
 type Asr = {
   installed: boolean; model: string; downloaded: boolean; loaded: boolean; state: string; error: string; device: string;
-  thai_model?: string; thai_loaded?: boolean;
+  thai_model?: string; thai_loaded?: boolean; thai_error?: string; gpu_error?: string;
 };
 /** one thing heard, from the robot's listening test or this PC's microphone */
 type Heard = {
@@ -33,32 +33,17 @@ type Heard = {
 type VoiceState = { bridge: string; connected: boolean; tts: boolean; spoken: Spoken[]; asr: Asr; listen: Listen; transcript?: Heard[] };
 type PcRec = { state: "idle" | "recording" | "transcribing"; level: number; started: number; error: string; result: Heard | null };
 const PC_MAX_S = 30;
+const CONSOLE_URL = `http://localhost:${window.location.port || "8780"}`;   // a microphone needs localhost or https
 
-/** wake word + the room the console would pick */
+/** what the robot does (or would do) with what was heard - live listening's rules for every source */
 function Decision({ e }: { e: Heard }) {
-  if (e.source === "voice") {
-    // a voice command: the robot's assistant already woke up on "lingxi lingxi"; show what the console did
-    const a = e.action || "";
-    const tone: Tone = a.includes("guiding") ? "success" : a.includes("can't") || a.includes("didn't") ? "error" : a.includes("confirm") || a.includes("asked") ? "primary" : "light";
-    return (
-      <div className="flex flex-wrap items-center gap-2">
-        {e.room && <Badge tone="success">room {e.room}</Badge>}
-        <Badge tone={tone}>{a || "nothing heard"}</Badge>
-      </div>
-    );
-  }
+  const a = e.action || "";
+  const tone: Tone = a.includes("guiding") ? "success" : a.includes("can't") || a.includes("didn't") ? "error"
+    : a.includes("confirm") || a.includes("asked") ? "primary" : "light";
   return (
     <div className="flex flex-wrap items-center gap-2">
-      <span className={cx("flex items-center gap-1 text-theme-xs", e.wake ? "text-success-600" : "text-gray-500")}>
-        {e.wake ? <CheckCircle2 className="h-4 w-4" /> : <XCircle className="h-4 w-4" />} wake word {e.wake ? "heard" : "not heard"}
-      </span>
-      {e.room ? (
-        <Badge tone="success">room {e.room}</Badge>
-      ) : e.ambiguous ? (
-        <Badge tone="warning">more than one room: {e.ambiguous.join(", ")} - asks again</Badge>
-      ) : (
-        <Badge tone="light">{e.action === "no working map" ? "rooms not checked - no working map" : "no room heard"}</Badge>
-      )}
+      {e.room ? <Badge tone="success">room {e.room}</Badge> : e.ambiguous ? <Badge tone="warning">more than one room: {e.ambiguous.join(", ")}</Badge> : null}
+      <Badge tone={tone}>{a === "no working map" ? "rooms not checked - no working map" : a || "nothing heard"}</Badge>
     </div>
   );
 }
@@ -88,7 +73,7 @@ export function VoiceTest({ replies, rooms }: { replies: Record<string, string>;
   };
   const startPc = async () => {
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
-      setPc((p) => ({ ...p, error: "This browser can't record here - open the console in Chrome or Edge at http://localhost:8780" }));
+      setPc((p) => ({ ...p, error: `This browser can't record here - open the console in Chrome or Edge at ${CONSOLE_URL}` }));
       return;
     }
     let stream: MediaStream;
@@ -98,7 +83,7 @@ export function VoiceTest({ replies, rooms }: { replies: Record<string, string>;
       const name = (e as DOMException)?.name ?? "";
       const error =
         name === "NotAllowedError"
-          ? "The microphone is blocked here - allow it for this page (the microphone icon in the address bar), or open the console in Chrome or Edge at http://localhost:8780 (Claude's built-in browser can't use the microphone)"
+          ? `The microphone is blocked here - allow it for this page (the microphone icon in the address bar), or open the console in Chrome or Edge at ${CONSOLE_URL} (browsers built into other apps often can't use the microphone)`
           : name === "NotFoundError"
             ? "No microphone found on this PC"
             : `Couldn't open the microphone (${name || String(e)})`;
@@ -189,19 +174,21 @@ export function VoiceTest({ replies, rooms }: { replies: Record<string, string>;
   const left = L.state === "recording" && L.started ? Math.max(0, Math.ceil(L.started + (L.seconds ?? 6) + 1 - now)) : 0;
   const m = L.answer?.match;
   const asr = v?.asr;
+  const model = asr?.thai_model ? `Typhoon ${asr.thai_model.replace("typhoon-", "")} (Thai)` : `Whisper ${asr?.model ?? ""}`;
   const asrText = !asr
     ? "…"
     : !asr.installed
-      ? "not installed on this PC (pip install -r requirements.txt)"
-      : asr.state === "error"
+      ? "not installed on this PC - run Start-AgiBot-Console.bat again (it installs requirements.txt)"
+      : asr.state === "error" && !asr.thai_model
         ? `error: ${asr.error}`
-        : asr.loaded
-          ? `${asr.thai_model ? `Thai: Typhoon ${asr.thai_model.replace("typhoon-", "")}, English: ` : ""}Whisper ${asr.model} on the ${asr.device}, ready`
+        : (asr.loaded || asr.thai_loaded)
+          ? `${model} on the ${asr.device}, ready`
           : asr.state === "downloading"
             ? "downloading the speech model (1.6 GB, first time only)…"
             : asr.state === "loading"
               ? "loading the speech model…"
-              : `Whisper ${asr.model} on the ${asr.device}, loads on the first test (about 10 s)${asr.downloaded ? "" : " - the model (1.6 GB) downloads first"}`;
+              : `${model}, loads on the first test (about 10 s)${asr.thai_model || asr.downloaded ? "" : " - the model (1.6 GB) downloads first"}`;
+  const asrNote = asr?.thai_error ? ` The Typhoon model in data\\asr couldn't load (${asr.thai_error}) - Whisper does Thai meanwhile.` : "";
 
   return (
     <Card className="p-5 sm:p-6">
@@ -285,27 +272,25 @@ export function VoiceTest({ replies, rooms }: { replies: Record<string, string>;
             </Button>
           </div>
           <p className="mt-2 text-theme-xs text-gray-500 dark:text-gray-400">
-            Press Listen, then say e.g. “หลิงชีหลิงชี พาไปห้อง {room} หน่อย” near the robot. Speech-to-text: {asrText}
+            Press Listen, then say e.g. “พาไปห้อง {room} หน่อย” near the robot, like a visitor (no wake word). Speech-to-text: {asrText}.{asrNote}
           </p>
           {L.state === "error" && <p className="mt-3 text-theme-sm text-error-600 dark:text-error-500">{L.error}</p>}
           {L.state === "done" && (
             <div className="mt-3 space-y-2 rounded-xl bg-gray-50 p-4 text-sm dark:bg-white/[0.03]">
               <p className="text-base font-medium text-gray-800 dark:text-white/90">{L.heard ? `“${L.heard}”` : "Nothing recognised"}</p>
               <div className="flex flex-wrap items-center gap-2">
-                <span className={cx("flex items-center gap-1 text-theme-xs", L.wake ? "text-success-600" : "text-gray-500")}>
-                  {L.wake ? <CheckCircle2 className="h-4 w-4" /> : <XCircle className="h-4 w-4" />} wake word {L.wake ? "heard" : "not heard"}
-                </span>
                 {m?.room ? (
                   <Badge tone={m.how === "exact" ? "success" : "warning"}>
                     room {m.room} {m.how === "close" ? `(close, ${Math.round((m.score ?? 0) * 100)}%)` : ""}
                   </Badge>
                 ) : m?.ambiguous ? (
                   <Badge tone="warning">more than one room: {m.ambiguous.join(", ")}</Badge>
-                ) : (
-                  <Badge tone="light">no room heard</Badge>
-                )}
+                ) : null}
+                <Badge tone={L.answer?.reply ? "primary" : "light"}>{L.answer?.action ?? "rooms not checked - no working map"}</Badge>
               </div>
-              {m?.room && <p className="text-theme-xs text-gray-500 dark:text-gray-400">Would guide to {m.room} - test only, nothing was sent to the robot.</p>}
+              <p className="text-theme-xs text-gray-500 dark:text-gray-400">
+                {L.answer?.reply ? `The robot would say “${L.answer.reply}”` : "The robot would say nothing"} - test only, nothing was sent to the robot.
+              </p>
               <p className="text-theme-xs text-gray-500 dark:text-gray-400">
                 {L.recorded} s recorded · loudest mic {(L.mic ?? 0) + 1} · level {L.level} dBFS
                 {(L.level ?? 0) < -50 ? " (very quiet - speak louder or closer to the robot)" : ""} · understood in {L.took} s
@@ -386,15 +371,15 @@ export function VoiceTest({ replies, rooms }: { replies: Record<string, string>;
                 )}
               </div>
               <p className="mt-2 text-theme-xs text-gray-500 dark:text-gray-400">
-                Records with this PC's microphone in the browser (allow it when asked), up to {PC_MAX_S} s. Say e.g. “หลิงชีหลิงชี พาไปห้อง {room} หน่อย”, then press Stop.
-                Speech-to-text: {asrText}
+                Records with this PC's microphone in the browser (allow it when asked), up to {PC_MAX_S} s. Say e.g. “พาไปห้อง {room} หน่อย”, then press Stop.
+                Speech-to-text: {asrText}.{asrNote}
               </p>
               {pc.error && <p className="mt-3 text-theme-sm text-error-600 dark:text-error-500">{pc.error}</p>}
               {pc.result && (
                 <div className="mt-3 space-y-2 rounded-xl bg-gray-50 p-4 text-sm dark:bg-white/[0.03]">
                   <p className="text-base font-medium text-gray-800 dark:text-white/90">{pc.result.heard ? `“${pc.result.heard}”` : "Nothing recognised"}</p>
                   <Decision e={pc.result} />
-                  {pc.result.room && <p className="text-theme-xs text-gray-500 dark:text-gray-400">Would guide to {pc.result.room} - test only, nothing was sent to the robot.</p>}
+                  <p className="text-theme-xs text-gray-500 dark:text-gray-400">Test only - nothing was sent to the robot.</p>
                   <p className="text-theme-xs text-gray-500 dark:text-gray-400">
                     {pc.result.secs} s recorded · level {pc.result.level} dBFS{(pc.result.level ?? 0) < -45 ? " (quiet - speak louder or closer)" : ""} · understood in {pc.result.took} s
                   </p>

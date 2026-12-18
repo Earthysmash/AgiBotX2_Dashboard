@@ -1,10 +1,22 @@
-"""Optional live cameras / LiDAR through a Foxglove-protocol WebSocket bridge (foxglove_bridge on the robot;
-on soc0 it is reachable over the LAN as 10.0.1.40 and over the robot's Wi-Fi as 192.168.88.88).
+"""The robot's ROS 2 side through a Foxglove-protocol WebSocket bridge (foxglove_bridge on soc0: 10.0.1.40 on the LAN,
+192.168.88.88 on the robot's Wi-Fi). Optional: without it the console shows how to start it (Sensors and Joints pages)
+and everything that needs it waits.
 
-The background session only subscribes (cameras, LiDAR, the robot's own pose estimate) and never calls services.
-The one thing it can send is publish_reloc_pose(): AgiBot's documented relocalization-from-a-pose - two messages on
-/integrated_command and /relocalization_pose, after the operator confirmed it in the console. Joint topics are never
-used. If no bridge is running the console simply shows how to start one; nothing else depends on it.
+What goes over it:
+- The background session (run_bridge / _session) subscribes, and keeps only what the console uses:
+  always the chest LiDAR (2 Hz down-sampled), the robot's SLAM pose (/slam/localization/odometry), its navigation task
+  replies and its speaker volume; while something asks for them, the 5 head cameras (Sensors page, face greeting
+  check), the joint and motor states (Joints page), the robot's planned routes (a trip on a map with virtual walls),
+  its speech status (after the console made it speak) and the microphones (the listening test). Subscriptions stay
+  open while wanted (no subscribe/unsubscribe churn on the robot's ROS).
+- stream_topics() / record_audio() open a connection of their own: the microphones and the robot's speech status
+  (voice commands, listening test) and the head-centre camera (face greeting).
+- call_service() calls the robot's ROS 2 services, only those in SERVICES: GetVolume / SetVolume (speaker volume),
+  PlayTts (the robot speaks) and SetMcPresetMotion (the optional greeting bow or wave - the server sends it only in
+  Stable Stand and at most every 10 min). Any other service is refused.
+- publish_reloc_pose(): AgiBot's documented relocalization from a pose - one string on /integrated_command and one
+  pose on /relocalization_pose, after the operator confirmed it in the console. Nothing else is published.
+Joint, kinematics and walking commands are never sent.
 """
 import asyncio
 import json
@@ -52,10 +64,18 @@ PATH_PERIOD = 0.5
 # Voice test (Assistant page): what the robot is saying, and its raw microphones while a listening test records.
 TTS_STATUS = "/interaction/tts_status"   # aimdk_msgs/TtsStatus: text, trace_id, status (1 begin, 2 playing, 3 end, 4 stop, 5 error)
 MIC_TOPIC = "/aima/hal/audio/capture"    # aimdk_msgs/AudioCapture: 16 kHz S16LE, 4 mics + 2 speaker refs, 30 ms chunks (12-14)
+# - with an external mic 1 mic + 1 reference channel (AimDK docs, Voice Control: mic_channels / ref_channels)
+MIC_SOURCE = "/aima/hal/audio/mic_source"  # aimdk_msgs/MicSourceChange: the robot switched microphones
 MIC_MAX_S = 20.0
 # AgiBot's own cleaned sound for its speech recognition (aimdk_msgs/ProcessedAudioOutput: header.sequence, stream_id,
 # audio_vad_state 1 begin / 2 processing / 3 end, audio_data). It only flows while the robot's own assistant listens.
 ROBOT_AUDIO = "/agent/process_audio_output"
+# The only robot services call_service() may call
+SERVICES = {"/aimdk_5Fmsgs/srv/GetVolume", "/aimdk_5Fmsgs/srv/SetVolume", "/aimdk_5Fmsgs/srv/PlayTts",
+            "/aimdk_5Fmsgs/srv/SetMcPresetMotion",
+            "/aimdk_5Fmsgs/srv/GetMicSourceRequest"}   # read only: which mic the robot uses (0 built-in, else external)
+RETRY_S = 15.0                 # reconnect this long after the bridge went away (at once when Settings changes the URL)
+KICKED_WAIT_S = 60.0           # after another viewer took the bridge over: leave it to them this long
 
 
 class BridgeState:
@@ -63,8 +83,7 @@ class BridgeState:
         self.status, self.detail = "off", ""
         self.frames = {}          # camera name -> (jpeg bytes, time)
         self.lidar = None         # (list of (x, y, z), time, frame_id) - last LiDAR frame that had points
-        self.lidar_empty_at = 0.0  # last time the LiDAR sent a frame with no points (or no timestamp)
-        self.scan2d = None        # (list of (x, y) in the level body frame, time) from the last good LiDAR frame
+        self.scan2d = None        # (list of (x, y) in the level body frame, time, the robot's SLAM pose then or None)
         self.slam_pose = None     # {"x", "y", "yaw", "q", "at"}: the robot's own estimate on its working map
         self.connected_at = 0.0   # when the current bridge session started
         self.camera_wanted_until = 0.0  # the Sensors page asked for camera frames until then
@@ -155,13 +174,18 @@ def mic_audio(chunks, info):
 
 
 def mic_piece(msg, now):
-    """One AudioCapture message -> ((time, robot stamp or None, bytes), format info)."""
+    """One AudioCapture message -> ((time, robot stamp or None, bytes), format info). The built-in array sends 4 mics +
+    2 speaker reference channels, an external mic 1 + 1 (AimDK docs): mic_channels / ref_channels say which."""
     info = msg.get("info") or {}
     st = msg.get("stamps") or {}
     stamp = st.get("sec", 0) + st.get("nanosec", 0) / 1e9 if st.get("sec") else None
+    mics = int(msg.get("mic_channels") or 0)
+    refs = int(msg.get("ref_channels") or 0)
+    channels = int(info.get("channels") or 0) or (mics + refs) or 6
+    mics = mics or (4 if channels == 6 else 1)
     return ((now, stamp, bytes((msg.get("data") or {}).get("data", b""))),
-            {"channels": int(info.get("channels") or 6), "mics": int(msg.get("mic_channels") or 4),
-             "rate": int(info.get("sample_rate") or 16000), "format": str(info.get("sample_format") or "S16LE")})
+            {"channels": channels, "mics": min(mics, channels), "rate": int(info.get("sample_rate") or 16000),
+             "format": str(info.get("sample_format") or "S16LE")})
 
 
 def robot_audio_piece(msg, now):
@@ -289,7 +313,9 @@ def cloud_points(msg, max_points=6000):
 
 
 async def run_bridge(state: BridgeState, url_getter):
-    """Reconnect loop; call as a background task. url_getter() returns the current URL ('' = off)."""
+    """Reconnect loop; call as a background task. url_getter() returns the current URL ('' = off).
+    After a session: retry in RETRY_S, or in KICKED_WAIT_S when another viewer took the bridge over - at once when
+    Settings changes the URL."""
     import websockets
     while True:
         url = url_getter()
@@ -304,9 +330,10 @@ async def run_bridge(state: BridgeState, url_getter):
                 await _session(ws, state, lambda: url_getter() == url)
         except Exception as exc:
             state.status, state.detail = "offline", f"{url}: {exc.__class__.__name__}"
-        for _ in range(30):                     # retry in 15 s - at once when Settings changes the URL
-            if url_getter() != url:
-                break
+        if state.status not in ("kicked", "offline"):   # the session ended without an error: never left 'live'
+            state.status, state.detail = "offline", f"{url}: the bridge closed the connection"
+        end = time.time() + (KICKED_WAIT_S if state.status == "kicked" else RETRY_S)
+        while time.time() < end and url_getter() == url:
             await asyncio.sleep(0.5)
 
 
@@ -333,32 +360,36 @@ async def _session(ws, state: BridgeState, still_current=lambda: True):
 
     async def ticker():
         nonlocal next_id
-        while True:
-            if not still_current():                            # Settings switched LAN <-> robot Wi-Fi
-                await ws.close()
-                return
-            want = ({LIDAR, SLAM_POSE, PNC_REPLY, VOLUME_TOPIC}
-                    | (set(CAMERAS.values()) if time.time() < state.camera_wanted_until else set())
-                    | (set(JOINT_TOPICS.values()) | set(MOTOR_TOPICS) if time.time() < state.joints_wanted_until else set())
-                    | (set(PATH_TOPICS) if time.time() < state.paths_wanted_until else set())
-                    | ({TTS_STATUS} if time.time() < state.tts_wanted_until else set())
-                    | ({MIC_TOPIC, ROBOT_AUDIO} if time.time() < state.mic_wanted_until else set()))
-            new, gone = [], []
-            for topic, c in list(wanted_ch.items()):
-                if topic in want and topic not in active:
-                    active[topic], by_sid[next_id] = next_id, c
-                    new.append({"id": next_id, "channelId": c["id"]})
-                    next_id += 1
-            for topic, sid in list(active.items()):
-                if topic not in want:
-                    gone.append(sid)
-                    del active[topic]
-                    by_sid.pop(sid, None)
-            if new:
-                await send({"op": "subscribe", "subscriptions": new})
-            if gone:
-                await send({"op": "unsubscribe", "subscriptionIds": gone})
-            await asyncio.sleep(0.5)
+        from websockets.exceptions import ConnectionClosed
+        try:
+            while True:
+                if not still_current():                        # Settings switched LAN <-> robot Wi-Fi
+                    await ws.close()
+                    return
+                want = ({LIDAR, SLAM_POSE, PNC_REPLY, VOLUME_TOPIC}
+                        | (set(CAMERAS.values()) if time.time() < state.camera_wanted_until else set())
+                        | (set(JOINT_TOPICS.values()) | set(MOTOR_TOPICS) if time.time() < state.joints_wanted_until else set())
+                        | (set(PATH_TOPICS) if time.time() < state.paths_wanted_until else set())
+                        | ({TTS_STATUS} if time.time() < state.tts_wanted_until else set())
+                        | ({MIC_TOPIC, ROBOT_AUDIO} if time.time() < state.mic_wanted_until else set()))
+                new, gone = [], []
+                for topic, c in list(wanted_ch.items()):
+                    if topic in want and topic not in active:
+                        active[topic], by_sid[next_id] = next_id, c
+                        new.append({"id": next_id, "channelId": c["id"]})
+                        next_id += 1
+                for topic, sid in list(active.items()):
+                    if topic not in want:
+                        gone.append(sid)
+                        del active[topic]
+                        by_sid.pop(sid, None)
+                if new:
+                    await send({"op": "subscribe", "subscriptions": new})
+                if gone:
+                    await send({"op": "unsubscribe", "subscriptionIds": gone})
+                await asyncio.sleep(0.5)
+        except ConnectionClosed:                               # the reader sees it too and ends the session
+            return
 
     tick = asyncio.create_task(ticker())
     try:
@@ -368,9 +399,8 @@ async def _session(ws, state: BridgeState, still_current=lambda: True):
                 op = m.get("op")
                 if op == "login":                               # cobridge asks clients to identify (no credentials)
                     await send({"op": "login", "userId": "x2-console", "username": "X2 Console"})
-                elif op == "kicked":
+                elif op == "kicked":                            # another viewer took over: let go (run_bridge waits)
                     state.status, state.detail = "kicked", "another viewer took over the bridge"
-                    await asyncio.sleep(3600)
                     return
                 elif op == "advertiseServices":
                     for s in m.get("services", []):
@@ -429,13 +459,14 @@ async def _session(ws, state: BridgeState, still_current=lambda: True):
                 state.frames[by_topic[topic]] = (msg.get("data", b""), now)
             elif topic == LIDAR:
                 stamp = msg.get("header", {}).get("stamp", {}).get("sec", 0)
-                pts = cloud_points(msg) if stamp else []
+                pts = cloud_points(msg) if stamp else []        # the robot sends empty frames when its LiDAR has no data
                 if pts:
                     state.lidar = (pts, now, msg.get("header", {}).get("frame_id", ""))
                     sp = state.slam_pose if state.slam_pose and now - state.slam_pose["at"] < 5 else None
-                    state.scan2d = (level_scan(pts, sp["q"] if sp else None), now)
-                else:                                           # the robot sends empty frames when its LiDAR has no data
-                    state.lidar_empty_at = now
+                    # the robot's pose of this moment goes with the sweep: one sweep a second is kept, and placed at
+                    # the newest pose a walking, turning robot's sweep landed in open space (robot test 2026-12-16)
+                    state.scan2d = (level_scan(pts, sp["q"] if sp else None), now,
+                                    {k: sp[k] for k in ("x", "y", "yaw", "at")} if sp else None)
             elif topic == PNC_REPLY:
                 state.pnc_replies = (state.pnc_replies + [(now, str(msg.get("data", ""))[:2000])])[-20:]
             elif topic in group_of:
@@ -486,28 +517,38 @@ def _joint_group(msg, now):
 
 
 async def call_service(state: BridgeState, name, request, timeout=6.0):
-    """Call one of the robot's ROS 2 services through the bridge session (its schemas come from the bridge) and
-    return the decoded response. Raises RuntimeError when the bridge is off, lacks the service, or the call fails."""
+    """Call one of the robot's ROS 2 services in SERVICES through the bridge session (its schemas come from the bridge)
+    and return the decoded response. Raises RuntimeError when the service isn't allowed, the bridge is off or lacks
+    the service, the connection fails, or the robot refuses or doesn't answer."""
+    if name not in SERVICES:
+        raise RuntimeError(f"{name} is not allowed by this console")
     ws, svc = state.ws, state.services.get(name)
     if ws is None:
         raise RuntimeError("the camera bridge is not connected")
     if svc is None:
-        raise RuntimeError(f"the bridge does not offer {name} - start it with the robot's message types (Settings)")
+        raise RuntimeError(f"the bridge does not offer {name} - start it with the robot's message types "
+                           "(the Sensors or Joints page shows the command)")
     key = (name, svc.get("id"))
     if key not in state.codecs:
         state.codecs[key] = (cdr.compile_encoder(svc["type"] + "_Request", svc["requestSchema"]),
                              cdr.compile(svc["type"] + "_Response", svc["responseSchema"]))
     encode, decode = state.codecs[key]
+    msg_body = encode(request)
     call_id, state.next_call = state.next_call, state.next_call + 1
     fut = asyncio.get_running_loop().create_future()
     state.pending[call_id] = fut
     try:
-        msg = bytes([2]) + struct.pack("<III", int(svc["id"]), call_id, 3) + b"cdr" + encode(request)
+        msg = bytes([2]) + struct.pack("<III", int(svc["id"]), call_id, 3) + b"cdr" + msg_body
         async with state.send_lock:
             await ws.send(msg)
         raw = await asyncio.wait_for(fut, timeout)
     except asyncio.TimeoutError as exc:
         raise RuntimeError(f"{name}: the robot did not answer within {timeout:.0f} s") from exc
+    except RuntimeError:                              # the robot refused, or the session ended while waiting
+        raise
+    except Exception as exc:                          # the connection closed under us (websockets.ConnectionClosed ...)
+        raise RuntimeError(f"{name}: connection closed - the camera bridge went away "
+                           f"({exc.__class__.__name__})") from exc
     finally:
         state.pending.pop(call_id, None)
     return decode(raw, 0)

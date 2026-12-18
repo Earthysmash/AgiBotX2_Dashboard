@@ -1,8 +1,9 @@
 """Reception assistant: what visitors may say to be guided to each waypoint ("room"), and what the robot says back.
 
-Stored on this PC (data/assistant.json), nothing on the robot. Matching is a plain phrase list - no LLM: after the
-robot's wake word ("หลิงชี หลิงชี") the recognized sentence is searched for each room's phrases. An exact phrase inside
-the sentence wins (the longest one); otherwise a close match covers small speech-recognition slips.
+Stored on this PC (data/assistant.json), nothing on the robot. Matching is a plain phrase list - no LLM: a sentence
+heard on the robot's microphones (voicecmd.py) is searched for each room's phrases. An exact phrase inside the sentence
+wins (the longest one); otherwise a close match covers small speech-recognition slips. The robot's own wake word
+("หลิงชี หลิงชี") belongs to AgiBot's assistant: reception leaves those conversations alone (heard_wake).
 """
 import copy
 import difflib
@@ -240,8 +241,10 @@ class Assistant:
                     raise ValueError(f"The '{k}' reply is longer than {MAX_REPLY_LEN} characters")
                 replies[k] = v or DEFAULT_REPLIES[k]
         if map_id and isinstance(d.get("phrases"), dict):
-            rooms = {}
+            rooms = dict((data.get("phrases") or {}).get(str(map_id)) or {})   # a room left out keeps its phrases
             for name in room_names:
+                if name not in d["phrases"]:
+                    continue
                 raw = _split(d["phrases"].get(name) or [])
                 clean, seen = [], set()
                 for p in raw:
@@ -258,6 +261,9 @@ class Assistant:
                     raise ValueError(f"{name}: at most {MAX_PHRASES} phrases")
                 rooms[name] = clean
             data.setdefault("phrases", {})[str(map_id)] = rooms
+        self._write(data)
+
+    def _write(self, data):
         with self.lock:
             self.data = data
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -265,20 +271,25 @@ class Assistant:
             tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
             tmp.replace(self.path)
 
+    def rename_room(self, map_id, old, new):
+        """A waypoint was renamed: its visitor phrases follow it."""
+        with self.lock:
+            data = copy.deepcopy(self.data)
+        rooms = (data.get("phrases") or {}).get(str(map_id)) or {}
+        if old in rooms:
+            rooms[new] = rooms.pop(old)
+            self._write(data)
+
+    def forget_room(self, map_id, name):
+        """A waypoint was deleted: its visitor phrases go too."""
+        with self.lock:
+            data = copy.deepcopy(self.data)
+        rooms = (data.get("phrases") or {}).get(str(map_id)) or {}
+        if rooms.pop(name, None) is not None:
+            self._write(data)
+
     def reply(self, key, room=""):
         return self.config()["replies"].get(key, "").replace("{room}", room)
-
-    def answer(self, text, map_id, room_names):
-        """What would happen if a visitor said `text`: the room, and what the robot says. Sends nothing anywhere."""
-        m = match(text, self.phrases_for(map_id, room_names))
-        if m and m.get("room"):
-            return {"heard": text, "match": m, "action": f"ask to confirm {m['room']}, then guide there on yes",
-                    "reply": self.reply("confirm", m["room"])}
-        if m and m.get("ambiguous"):
-            return {"heard": text, "match": m, "action": "ask again (more than one room fits)",
-                    "reply": self.reply("unknown")}
-        return {"heard": text, "match": None, "action": "no room heard", "reply": self.reply("unknown")}
-
 
 def heard_wake(text):
     """Did the sentence start with (or contain) the robot's wake word?"""

@@ -118,11 +118,15 @@ for bad, why in (({"replies": {"go": "x" * 400}}, "longer than"), ({"phrases": {
         check(f"refused: {why}", False)
     except ValueError as exc:
         check(f"refused: {why}", why in str(exc), str(exc))
-r = b.answer("พาไปห้องเนปจูนหน่อย", "42", ["Neptune", "Mars"])
-check("answer: the room, and the robot asks to confirm it before guiding", r["match"]["room"] == "Neptune"
-      and r["reply"] == "คุณจะไปห้อง Neptune ใช่ไหมครับ" and "confirm Neptune" in r["action"], str(r))
-r = b.answer("ห้องน้ำอยู่ไหน", "42", ["Neptune", "Mars"])
-check("answer: nothing heard -> the 'unknown' line", r["match"] is None and r["reply"] == c["replies"]["unknown"], str(r))
+b.save({"phrases": {"Mars": "ดาวอังคาร"}}, "42", ["Neptune", "Mars"])
+check("saving one room's phrases leaves the other rooms' as they were",
+      b.phrases_for("42", ["Neptune", "Mars"]) == {"Neptune": ["เนปจูน", "ห้องเนปจูน"], "Mars": ["ดาวอังคาร"]},
+      str(b.phrases_for("42", ["Neptune", "Mars"])))
+b.rename_room("42", "Neptune", "Pluto")
+check("a renamed waypoint keeps its phrases", b.phrases_for("42", ["Pluto", "Mars"])["Pluto"] == ["เนปจูน", "ห้องเนปจูน"])
+b.forget_room("42", "Mars")
+check("a deleted waypoint's phrases go with it",
+      assistant.Assistant(tmp / "assistant.json").phrases_for("42", ["Mars"]) == {"Mars": []})
 
 for said, want in (("หลิงชีหลิงชี พาไปห้อง A หน่อย", True), ("หลิงซี หลิงซี", True), ("Lingxi take me to A", True),
                   ("พาไปห้อง A หน่อย", False), ("", False)):

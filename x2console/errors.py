@@ -22,23 +22,25 @@ TITLES = {
     "nav-cancel": "Couldn't stop the robot's navigation",
 }
 
-CONNECT_HINT = ("Check the robot is switched on and the LAN cable is plugged in (this PC must be 10.0.1.100/24). "
-                "If you use Wi-Fi or the robot's hotspot, check the addresses in Settings.")
+CONNECT_HINT = ("Check the robot is switched on and the LAN cable is plugged in (this PC needs a fixed address on the "
+                "robot's LAN, such as 10.0.1.100/24). If you use Wi-Fi or the robot's hotspot, check the addresses in "
+                "Settings.")
 
 # The robot's map / SLAM side. On this X2 these answered 404 when the modules behind them never started: from the
 # 2026-11-20 18:03 boot to 2026-12-02 its logs said "license denied: SignatureInvalid(5) ... default license missing signature"
 # (MapManagerModule in map_manager.log; MappingModule / LocalizationModule / RelocalizationModule in the SLAM log).
 # Found with the read-only tools/robot-inspect/inspect9.sh and inspect10.sh on 2026-12-02.
 MAP_SERVICES = ("MappingService", "LocalizationService", "RelocalizationService", "SLAMLocalizationService")
-MAP_GETTERS = ("GetStoredMapNames", "GetCurrentWorkingMap", "Get2DWholeMap", "GetTopoMsgs", "SLAMGetCurrentLocalizationState")
+MAP_GETTERS = ("GetStoredMapNames", "GetCurrentWorkingMap", "Get2DWholeMap", "SLAMGetCurrentLocalizationState")
 MAP_DOWN = {"short": "Map service not answering",
             "hint": "If navigation and live state still work (top bar), only the robot's map service stopped - it may be "
                     "restarting. Wait a minute; if it keeps going on and off, restart the robot."}
 MAP_LICENSE = {
     "short": "Map service off (robot license)",
     "hint": "Only AgiBot after-sales can fix this, with a correctly signed license - send them the license error "
-            "(full text, read-only: tools\\robot-inspect\\x2-inspect.ps1 -Target agi@10.0.1.41 -Stage 10). Live state "
-            "still works; maps, relocalization and trips to waypoints wait for the fix.",
+            "(full text, read-only, from the console folder: powershell -ExecutionPolicy Bypass -File "
+            "tools\\robot-inspect\\x2-inspect.ps1 -Target agi@10.0.1.41 -Stage 10). Live state still works; maps, "
+            "relocalization and trips to waypoints wait for the fix.",
 }
 
 
@@ -80,7 +82,8 @@ def explain(message, robot_code=None, command=False):
     if "another d1 server already answers" in low:
         return {"reason": msg.split(" (")[0] + ".", "hint": "Close the other D1 window first, or keep using it as it is."}
     if "d1 python" in low:
-        return {"reason": msg, "hint": "Install the D1 packages once: python -m pip install -r d1\\requirements.txt"}
+        return {"reason": msg, "hint": "Install the D1 packages once into that Python (named above - the D1 does not use "
+                                       "the console's .venv): <that python> -m pip install -r d1\\requirements.txt"}
     if "use the d1 panel" in low or "stay in the d1 panel" in low:
         return {"reason": "Arming, follow, teleop and special actions are only sent from the D1's own control panel.",
                 "hint": "Open D1 → Control."}
@@ -108,17 +111,25 @@ def explain(message, robot_code=None, command=False):
 
     if msg.startswith("Can't import"):
         return {"reason": msg.split(": ", 1)[-1],
-                "hint": "Pick the map's PNG and its JSON together (as saved in data\\maps or C:\\X2\\maps)."}
+                "hint": "Pick the map's PNG and its JSON together (as the console saves them in its data\\maps folder)."}
 
     if "read-only mode" in low:
-        return {"reason": "Read-only mode is on, so the console blocks every command that changes the robot.",
+        return {"reason": "Read-only mode is on, so the console blocks every command that changes the robot "
+                          "(STOP still works).",
                 "hint": "Turn it off in Settings → Safety if you mean to control the robot."}
     if "needs operator confirmation" in low:
         return {"reason": "The command was not confirmed in the console's dialog, so it was not sent.",
                 "hint": "Use the buttons in the console; each one asks for confirmation first."}
     if "not allowed by this console" in low:
-        return {"reason": "This console only sends map, localization and navigation commands - never joint or motion commands.",
+        return {"reason": "This console only sends map, localization and navigation commands, the robot's speech and "
+                          "volume, and the optional greeting bow or wave (a preset, through the camera bridge) - never "
+                          "joint or kinematics commands.",
                 "hint": ""}
+    # the live state (MQTT): a connection that went quiet or broke in the middle of a message is dropped and reopened
+    if "mqtt broker" in low and "reconnecting" in low:
+        return {"reason": f"The live state connection to {where} went quiet or broke in the middle of a message, so the "
+                          "console dropped it and connects again.",
+                "hint": _connect_hint(where) + " If it keeps happening, the robot's Wi-Fi or cable link is unsteady."}
     if msg.startswith("Not ready:"):
         checks = [c.strip() for c in msg[len("Not ready:"):].split(";") if c.strip()]
         hints = []
@@ -128,7 +139,8 @@ def explain(message, robot_code=None, command=False):
         if "robot license" in joined:
             hints.append(MAP_LICENSE["hint"])
         if "live robot state offline" in joined:
-            hints.append("The live state comes over MQTT from 10.0.1.40:1883 - check the connection to the robot.")
+            hints.append("The live state comes over MQTT from the robot (the address in Settings → Robot connection) - "
+                         "check this PC's link to the robot.")
         if "no working map" in joined:
             hints.append("Set a working map in Mapping → Map library (★).")
         if "not localized" in joined:
