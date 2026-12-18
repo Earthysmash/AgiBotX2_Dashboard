@@ -1,0 +1,20 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Maps and recordings made on this PC (they show the building's floor plan): never in git
+data/
+*.log
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+
+# Claude Code local settings
+.claude/
+
+# Web build tools (the built page in web/dist IS committed: no Node.js needed to run)
+web/node_modules/

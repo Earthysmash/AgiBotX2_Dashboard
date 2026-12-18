@@ -1,0 +1,5 @@
+fastapi>=0.110                 # the page and its API
+uvicorn>=0.29
+websockets>=12                 # the robot's foxglove_bridge
+numpy>=1.26                    # maps and scan matching
+opencv-python-headless>=4.9    # distance transform and PNG pictures of the map
