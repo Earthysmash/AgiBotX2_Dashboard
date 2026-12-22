@@ -17,6 +17,7 @@ import binascii
 import math
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
@@ -35,6 +36,7 @@ from .bridge import (CAMERA_HOLD, CAMERAS, JOINT_HOLD, MIC_SOURCE, MIC_TOPIC, RO
                      publish_reloc_pose, record_audio, robot_sound, run_bridge, stream_topics)
 from .greeter import GREET_CAMERA, Greeter, YuNetDetector
 from .d1 import D1Error, D1Service
+from .screening import Screening
 from .navigator import MIN_CLEARANCE_M, NO_ROUTE_GAP, Navigator
 from .robot import RELOC_TIMEOUT_S
 
@@ -160,7 +162,7 @@ def _thin(seq, limit):
 
 
 def create_app(cfg, api, robot, log, start_live=None, background=True, navigator=None, routes=None, d1=None,
-               assistant=None, walls=None, asr=None):
+               assistant=None, walls=None, asr=None, screening=None):
     """start_live() starts the MQTT subscriber; background=False (tests) runs no poller, bridge or MQTT."""
     tasks, png_cache, fit_cache, link_up, pc_net = [], {}, {}, {}, {}
     running = set()                     # one-off background tasks (a listening test), kept referenced until they end
@@ -177,6 +179,14 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
     routes = routes or rooms.Routes(config.DATA_DIR / "routes.json")
     helper = assistant or Assistant(config.DATA_DIR / "assistant.json")
     d1 = d1 or D1Service(cfg, config.APP_DIR / "d1", config.DATA_DIR / "d1-server.log")
+    screening = screening or Screening(cfg, d1, config.DATA_DIR / "screening", log=log)
+
+    async def red_watch_loop():
+        """The D1's red (weapon) events -> alerts on every page, whichever robot is selected. Each second while the
+        D1 server answers; every 3 s while it doesn't (a closed port takes ~1 s to fail on Windows)."""
+        while True:
+            up = await asyncio.to_thread(screening.poll_red)
+            await asyncio.sleep(1.0 if up else 3.0)
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -201,9 +211,16 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
             tasks.append(asyncio.create_task(voice_loop()))
             tasks.append(asyncio.create_task(trip_speech_loop()))
             tasks.append(asyncio.create_task(greet_loop()))
+            tasks.append(asyncio.create_task(red_watch_loop()))
+            if cfg.get("screening_on"):
+                try:
+                    screening.start()
+                except Exception as exc:                  # no model yet: the Screening page says why
+                    log.add("FAILED", f"Screening didn't start: {exc}")
         yield
         for t in tasks:
             t.cancel()
+        screening.stop()
         if d1.running():                                  # don't leave the D1 server behind when the console closes
             try:
                 await asyncio.to_thread(d1.stop)
@@ -251,6 +268,9 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
         ("POST", "/api/voice/say"): "The robot couldn't say that", ("POST", "/api/voice/listen"): "Couldn't start the listening test",
         ("POST", "/api/voice/transcribe"): "Couldn't transcribe the recording",
         ("DELETE", "/api/voice/transcript"): "Couldn't clear the transcript",
+        ("POST", "/api/screening/start"): "Couldn't start screening", ("POST", "/api/screening/stop"): "Couldn't stop screening",
+        ("POST", "/api/screening/rules"): "Couldn't save the screening rules",
+        ("POST", "/api/screening/red-source"): "Couldn't change where red alerts come from",
     }
 
     def title_for(request: Request):
@@ -261,6 +281,10 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
             return "Couldn't load the map"
         if request.url.path.startswith("/api/d1/x/"):
             return "D1 request failed" if request.method == "GET" else "The D1 didn't accept that"
+        if request.url.path.startswith("/api/screening/alerts/"):
+            return "Couldn't answer the alert"
+        if request.url.path.startswith("/api/screening/events/"):
+            return "Couldn't save the review" if request.method == "POST" else "No snapshot"
         return ROUTE_TITLES.get((request.method, request.url.path), "Something went wrong")
 
     def failure(request, status, msg, robot_code=None):
@@ -314,7 +338,7 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
         return {
             "version": __version__, "now": now, "read_only": bool(cfg["read_only"]),
             "link": link_of(cfg), "links_up": dict(link_up), "pc_wifi": dict(pc_net) or None,
-            "robot": cfg.get("robot", "x2"), "d1_url": d1.base(),
+            "robot": cfg.get("robot", "x2"), "d1_url": d1.base(), "screening": screening.brief(),
             "api": {"ok": robot.api_ok, "error": robot.api_error,
                     **(errors.explain(robot.api_error) if robot.api_ok is False else {})},
             "live": {"status": snap["status"], "error": snap["error"], "channels": len(snap["channels"]),
@@ -416,6 +440,110 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
         if request.method == "POST":
             log.add("OK" if status < 400 else "FAILED", f"D1 /{path[:80]}: HTTP {status}")
         return JSONResponse(data, status_code=status)
+
+    # ------------------------------------------------------- visitor screening
+    @app.get("/api/screening")
+    def screening_state():
+        return screening.snapshot()
+
+    def screening_source(value):
+        """Where screening reads pictures: the D1 server's camera, a webcam number, a camera URL or a video file."""
+        v = str(value or "").strip()
+        if v in ("", "d1"):
+            return "d1"
+        if v.isdecimal() and int(v) < 10:
+            return v
+        if v.lower().startswith(("rtsp://", "http://", "https://")):
+            return v
+        p = Path(v)
+        if p.suffix.lower() in (".mp4", ".avi", ".mkv", ".mov", ".m4v", ".webm") and p.is_file():
+            return str(p)
+        raise ApiError(400, "Source must be d1, a webcam number (0-9), an rtsp/http URL or a video file that exists")
+
+    @app.post("/api/screening/start")
+    async def screening_start(request: Request):
+        d = await body_of(request)
+        source = screening_source(d.get("source", cfg.get("screening_source", "d1")))
+        if screening.running() and source != cfg.get("screening_source"):
+            await asyncio.to_thread(screening.stop)
+        cfg["screening_source"] = source
+        try:
+            await asyncio.to_thread(screening.start)
+        except FileNotFoundError as exc:
+            raise ApiError(409, str(exc)) from exc
+        except Exception as exc:                          # a model onnxruntime can't load, ...
+            raise ApiError(500, f"Screening couldn't start: {exc}") from exc
+        cfg["screening_on"] = True
+        config.save(cfg)
+        log.add("COMMAND", f"Screening on ({source})")
+        return ok("Screening is on", source=source)
+
+    @app.post("/api/screening/stop")
+    async def screening_stop():
+        await asyncio.to_thread(screening.stop)
+        cfg["screening_on"] = False
+        config.save(cfg)
+        log.add("COMMAND", "Screening off")
+        return ok("Screening is off")
+
+    @app.post("/api/screening/red-source")
+    async def screening_red_source(request: Request):
+        value = str((await body_of(request)).get("red_source", ""))
+        if value not in ("auto", "d1", "console", "both"):
+            raise ApiError(400, "red_source must be auto, d1, console or both")
+        cfg["screening_red_source"] = value
+        config.save(cfg)
+        log.add("COMMAND", f"Red alerts from: {value}")
+        return ok("Red alert source saved", red_source=value)
+
+    @app.post("/api/screening/rules")
+    async def screening_rules(request: Request):
+        try:
+            rules = await asyncio.to_thread(screening.set_rules, await body_of(request))
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
+        log.add("COMMAND", "Screening rules changed: " + ", ".join(f"{k}={v['tier']}" for k, v in rules["items"].items()))
+        return ok("Screening rules saved", rules=rules)
+
+    @app.post("/api/screening/alerts/{alert_id}/ack")
+    async def screening_ack(alert_id: str, request: Request):
+        verdict = (await body_of(request)).get("verdict")
+        try:
+            a = await asyncio.to_thread(screening.ack, alert_id, verdict)
+        except KeyError as exc:
+            raise ApiError(404, "No such alert") from exc
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
+        except RuntimeError as exc:
+            raise ApiError(502, str(exc)) from exc
+        log.add("COMMAND", f"Red alert answered: {a['label']} -> {verdict or 'seen'}")
+        return ok("Alert answered", alert=a)
+
+    @app.post("/api/screening/events/{event_id}/review")
+    async def screening_review(event_id: str, request: Request):
+        try:
+            e = await asyncio.to_thread(screening.review, event_id, (await body_of(request)).get("verdict"))
+        except KeyError as exc:
+            raise ApiError(404, "No such event") from exc
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from exc
+        return ok("Review saved", event=e)
+
+    @app.get("/api/screening/events/{event_id}.jpg")
+    def screening_snapshot(event_id: str):
+        p = screening.snapshot_path(event_id)
+        if p is None:
+            raise ApiError(404, "No snapshot")
+        return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/screening/frame.jpg")
+    def screening_frame():
+        """The newest analysed picture with the tier boxes drawn on it. The page fetches it again and again (no
+        never-ending MJPEG response: one would hold up the console's Ctrl+C shutdown while the page is open)."""
+        seq, jpg = screening.view_jpeg()
+        if not jpg:
+            raise ApiError(404, "No analysed picture yet")
+        return Response(jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store", "X-Frame-Seq": str(seq)})
 
     # ------------------------------------------------------------------- maps
     @app.post("/api/maps/import")
@@ -854,6 +982,18 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
             return ok("Relocalization started; your position is used as the route start")
 
         raise ApiError(404, f"Unknown command {action}")
+
+    # ------------------------------------------------- the robot's SLAM in 3D (Dashboard): /api/slam3d...
+    from . import slam3d
+    slam3d.add_routes(app, robot)
+
+    # ------------------------------------------------- drive the robot from this PC (Teleop, Mapping): /api/teleop...
+    from . import teleop as teleop_module
+    teleop_module.add_routes(app, robot, cfg, log, nav, ApiError, ok, teleop=getattr(robot, "teleop", None))  # demo: simulated
+
+    # ------------------------------------------------- X2 On-Prem inside the console (its page): /api/onprem...
+    from . import onprem as onprem_module
+    onprem_module.add_routes(app, cfg, log, ApiError, ok)
 
     # ------------------------------------------------- LiDAR vs the map
     @app.get("/api/reloc/scan")

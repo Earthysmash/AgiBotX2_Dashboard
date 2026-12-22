@@ -126,7 +126,7 @@ export function D1Setup() {
               </div>
             </div>
             <div className="mt-6 flex flex-wrap items-center justify-between gap-3">
-              <span className="text-theme-xs text-gray-500 dark:text-gray-400">
+              <span className="min-w-0 break-all text-theme-xs text-gray-500 dark:text-gray-400">
                 {running && service?.started ? `pid ${service.pid} · ${fmtSecs((state?.now ?? Date.now() / 1000) - service.started)}` : `Python: ${service?.python ?? "…"}`}
               </span>
               {running ? (

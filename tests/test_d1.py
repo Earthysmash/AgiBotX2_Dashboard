@@ -69,13 +69,40 @@ check("target relayed", code == 200 and "suggestion" in target)
 code, out = svc.relay("POST", "/api/motion", {"action": "stop"})
 check("STOP relayed with the D1 motion header", code == 200, f"{code} {out}")
 
-for body, path in (({"action": "start"}, "/api/motion"), ({"action": "select_mode", "mode": "teleop"}, "/api/motion"),
-                   ({"deadman": True, "command": [1, 0, 0]}, "/api/teleop"), ({"action": "motion", "motion": "jump"}, "/api/teleop")):
+# Teleop from the console: relayed to the D1 server, whose own interlock answers (409: no robot bridge online)
+for body, path, what in (({"action": "start"}, "/api/motion", "arm"),
+                         ({"action": "select_mode", "mode": "teleop"}, "/api/motion", "Teleop mode"),
+                         ({"deadman": True, "command": [0.5, 0, 0]}, "/api/teleop", "a drive command"),
+                         ({"deadman": False, "command": [0, 0, 0]}, "/api/teleop", "a released deadman"),
+                         ({"action": "stand"}, "/api/teleop", "stand-up")):
+    code, out = svc.relay("POST", path, body)
+    check(f"{what} relayed; the D1 server's interlock refuses it with no bridge (409)", code == 409, f"{code} {out}")
+# ... but not special motions, unknown actions or faster than the console's cap
+for body, path, what in (({"action": "motion", "motion": "jump"}, "/api/teleop", "special motion"),
+                         ({"action": "select_mode", "mode": "dance"}, "/api/motion", "unknown mode"),
+                         ({"action": "arm_all"}, "/api/motion", "unknown action"),
+                         ({"deadman": True, "command": [1.0, 0, 0]}, "/api/teleop", "1.0 m/s forward (cap 0.8)"),
+                         ({"deadman": True, "command": [0, 0]}, "/api/teleop", "two-number command"),
+                         ({"deadman": False, "command": [0.3, 0, 0]}, "/api/teleop", "released deadman with speed")):
     try:
         svc.relay("POST", path, body)
-        check(f"POST {path} {body} refused", False)
+        check(f"{what} refused by the console", False)
     except D1Error as exc:
-        check(f"POST {path} {body.get('action') or 'teleop'} refused (stays in the D1 panel)", exc.status == 403)
+        check(f"{what} refused by the console (403)", exc.status == 403, str(exc))
+# read-only: only STOP and a released deadman get through
+svc.cfg["read_only"] = True
+for body, path, what in (({"action": "start"}, "/api/motion", "arm"), ({"deadman": True, "command": [0.2, 0, 0]}, "/api/teleop", "drive"),
+                         ({"action": "stand"}, "/api/teleop", "stand-up")):
+    try:
+        svc.relay("POST", path, body)
+        check(f"read-only: {what} refused", False)
+    except D1Error as exc:
+        check(f"read-only: {what} refused (403)", exc.status == 403 and "Read-only" in str(exc), str(exc))
+code, out = svc.relay("POST", "/api/motion", {"action": "stop"})
+check("read-only: STOP still relayed", code == 200, f"{code} {out}")
+code, out = svc.relay("POST", "/api/teleop", {"deadman": False, "command": [0, 0, 0]})
+check("read-only: releasing the deadman still relayed", code in (200, 409), f"{code} {out}")
+svc.cfg["read_only"] = False
 
 code, out = svc.relay("POST", "/api/survey/capture", {"label": "test"})
 check("survey capture relayed (409: no camera frame)", code == 409, f"{code} {out}")

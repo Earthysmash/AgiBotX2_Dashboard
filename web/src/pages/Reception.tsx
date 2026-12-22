@@ -3,9 +3,11 @@ import { useState } from "react";
 import { deg, send, type Room } from "../api";
 import { useGuide, useRooms } from "../actions";
 import { LEGEND, Legend, MapView, type PoseInput, type RoutePreview } from "../components/MapView";
+import { withOnPrem } from "../components/OnPremButton";
 import { useRelocAssist } from "./RelocAssist";
 import { PoseModal } from "../components/PoseForm";
 import { Badge, Button, Card, CardHeader, Checklist, Empty, IconButton, PageHeader, Toggle } from "../components/ui";
+import { mapServiceOff, OnPremGo } from "../components/OnPremGo";
 import { errorToast, useApp } from "../context";
 import { cx, fmtSecs, pretty } from "../util";
 
@@ -42,6 +44,11 @@ export function Reception() {
   return (
     <>
       <PageHeader title="Reception" />
+      {mapServiceOff(state) && (
+        <div className="mb-4 md:mb-6">
+          <OnPremGo />
+        </div>
+      )}
       <div className="grid grid-cols-12 gap-4 md:gap-6">
         <div className="col-span-12 space-y-4 md:space-y-6 xl:col-span-4">
           {(job || trip) && (
@@ -90,7 +97,7 @@ export function Reception() {
           )}
           <Card className="p-5 sm:p-6">
             <CardHeader title="Readiness" subtitle="All must pass before Go" right={<Badge tone={state.ready ? "success" : "warning"}>{state.ready ? "Ready" : "Not ready"}</Badge>} />
-            <Checklist items={state.readiness} />
+            <Checklist items={withOnPrem(state.readiness)} />
           </Card>
         </div>
 

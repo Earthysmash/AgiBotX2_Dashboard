@@ -2,6 +2,7 @@ import { Check, Eye, FileUp, LocateFixed, Map as MapIcon, Play, Save, Square, St
 import { useEffect, useRef, useState } from "react";
 import { send } from "../api";
 import { LEGEND, Legend, MapView } from "../components/MapView";
+import { TeleopPanel } from "../components/TeleopPanel";
 import { Alert, Badge, Button, Card, CardHeader, Empty, IconButton, Input, Label, PageHeader } from "../components/ui";
 import { errorToast, useApp } from "../context";
 import { cx, fmtSecs, pretty } from "../util";
@@ -320,6 +321,9 @@ export function Mapping() {
               </>
             )}
           </Card>
+
+          {/* drive the mapping walk from this PC (teleop works while the robot builds a map) */}
+          {(step === "prepare" || step === "walk") && <TeleopPanel compact />}
 
           <Card className="overflow-hidden px-4 pb-3 pt-4 sm:px-6">
             <CardHeader

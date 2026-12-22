@@ -57,6 +57,15 @@ export type Route = { name: string; stops: { waypoint: string; dwell: number }[]
 export type RouteCheck = { ok: true; to: Room; known: boolean; narrow: Gap | null; closed: boolean; walled?: boolean; warning: string | null; walls?: number };
 
 export type RobotId = "x2" | "d1";
+export type ScreeningTier = "green" | "yellow" | "orange" | "red";
+export type ScreeningAlert = {
+  id: string; source: "d1" | "screening"; label: string; reason: string; confidence: number | null; time: number;
+  acked: boolean; verdict: string | null; evidence: string;
+};
+export type ScreeningBrief = {
+  on: boolean; status: string; alerts: ScreeningAlert[]; now: Partial<Record<ScreeningTier, number>>;
+  recent: { id: string; tier: ScreeningTier; items: string[]; time: number }[];
+};
 
 export type State = {
   version: string;
@@ -69,6 +78,8 @@ export type State = {
   pc_wifi?: { ssid: string | null; on_robot_ap: boolean } | null;
   robot: RobotId;
   d1_url: string;
+  /** visitor screening: red alerts still ringing (any robot selected), tiers in view now, the newest events */
+  screening?: ScreeningBrief;
   api: { ok: boolean | null; error: string } & Explained;
   live: { status: string; error: string; channels: number } & Explained;
   mode: string;

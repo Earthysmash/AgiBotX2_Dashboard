@@ -169,7 +169,8 @@ export function Segmented<T extends string>({ value, options, onChange }: {
   value: T; options: { value: T; label: ReactNode; disabled?: boolean }[]; onChange: (v: T) => void;
 }) {
   return (
-    <div className="flex items-center gap-0.5 rounded-lg bg-gray-100 p-0.5 dark:bg-gray-900">
+    // flex-wrap + flex-1: one row while the options fit, more rows on a narrow (phone) screen instead of running off it
+    <div className="flex flex-wrap items-center gap-0.5 rounded-lg bg-gray-100 p-0.5 dark:bg-gray-900">
       {options.map((o) => (
         <button
           key={o.value}
@@ -177,7 +178,7 @@ export function Segmented<T extends string>({ value, options, onChange }: {
           disabled={o.disabled}
           onClick={() => onChange(o.value)}
           className={cx(
-            "w-full rounded-md px-3 py-2 text-theme-sm font-medium whitespace-nowrap transition disabled:cursor-not-allowed disabled:opacity-40",
+            "flex-1 rounded-md px-3 py-2 text-theme-sm font-medium whitespace-nowrap transition disabled:cursor-not-allowed disabled:opacity-40",
             value === o.value
               ? "bg-white text-gray-900 shadow-theme-xs dark:bg-gray-800 dark:text-white"
               : "text-gray-500 hover:text-gray-900 dark:text-gray-400 dark:hover:text-white",
@@ -196,7 +197,8 @@ export function PageHeader({ title, children }: { title: string; children?: Reac
       <h2 className="text-xl font-semibold text-gray-800 dark:text-white/90">{title}</h2>
       <div className="flex items-center gap-3">
         {children}
-        <nav className="text-sm">
+        {/* the breadcrumb only repeats the title: left out on a phone so the header's buttons keep their room */}
+        <nav className="hidden text-sm sm:block">
           <ol className="flex items-center gap-1.5">
             <li>
               <a className="text-gray-500 hover:text-brand-500 dark:text-gray-400" href="#/dashboard">
@@ -212,7 +214,8 @@ export function PageHeader({ title, children }: { title: string; children?: Reac
   );
 }
 
-export function Checklist({ items }: { items: { ok: boolean; text: string }[] }) {
+/** action: a button at the end of the line (e.g. On-Prem when the robot's map licence is refused) */
+export function Checklist({ items }: { items: { ok: boolean; text: string; action?: ReactNode }[] }) {
   return (
     <ul className="space-y-3">
       {items.map((it) => (
@@ -223,6 +226,7 @@ export function Checklist({ items }: { items: { ok: boolean; text: string }[] })
             <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-warning-500" />
           )}
           <span className={cx("text-sm", it.ok ? "text-gray-700 dark:text-gray-300" : "text-gray-800 dark:text-white/90")}>{it.text}</span>
+          {it.action && <span className="ml-auto shrink-0">{it.action}</span>}
         </li>
       ))}
     </ul>

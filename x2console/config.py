@@ -33,6 +33,14 @@ DEFAULTS = {
     "d1_imgsz": 640,
     "d1_python": "",                              # empty = the system Python that has Flask/OpenCV/ultralytics
     "d1_ssh": "firefly@192.168.234.1",
+    # Visitor screening (x2console/screening.py): tiers from what people wear in the D1 camera + the D1's red events
+    "screening_on": False,                        # the switch on the Screening page, remembered across restarts
+    "screening_source": "d1",                     # "d1" = the D1 server's camera; or a video file / webcam number / rtsp URL
+    "screening_fps": 6,                           # pictures analysed per second (the model runs on this PC's CPU)
+    "screening_threads": 4,                       # CPU threads for the model (the D1 server needs the CPU too)
+    # red (gun/knife) alerts from: "auto" = the console's weapon model while screening runs with it, else the D1's
+    # events; "d1" = the D1 server's events only; "console" = the console's model only; "both"
+    "screening_red_source": "auto",
     # Safety
     "read_only": False,               # True blocks every command that changes the robot (STOP still works)
     "port": 8780,

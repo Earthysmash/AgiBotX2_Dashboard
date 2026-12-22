@@ -1,13 +1,16 @@
 import { ArrowRight, BatteryFull, BatteryLow, BatteryMedium, Footprints, LocateFixed, Map as MapIcon, Navigation } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { useRooms } from "../actions";
 import { deg, getJSON } from "../api";
 import { AreaChart, RadialGauge } from "../components/charts";
 import { LEGEND, Legend, MapView } from "../components/MapView";
+import { withOnPrem } from "../components/OnPremButton";
 import { Badge, Card, CardHeader, Checklist, Empty, PageHeader, Segmented, type Tone } from "../components/ui";
 import { useApp } from "../context";
 import { useRelocAssist } from "./RelocAssist";
 import { cx, fmtSecs, NAV_READY_MODES, parseLog, pretty } from "../util";
+
+const SlamMap3D = lazy(() => import("../components/SlamMap3D"));   // three.js loads after the page
 
 function Metric({ icon, label, value, badge, tone }: { icon: ReactNode; label: string; value: ReactNode; badge: ReactNode; tone: Tone }) {
   return (
@@ -126,7 +129,7 @@ export function Dashboard() {
                   ? "All checks pass. Pick a room in Reception to guide a visitor."
                   : `${state.readiness.length - passed} check${state.readiness.length - passed === 1 ? "" : "s"} still failing - see below.`}
               </p>
-              <Checklist items={state.readiness} />
+              <Checklist items={withOnPrem(state.readiness)} />
             </div>
             <div className="flex items-center justify-center gap-5 px-6 py-4 sm:gap-8 sm:py-5">
               {[
@@ -143,10 +146,23 @@ export function Dashboard() {
           </Card>
         </div>
 
-        <div className="col-span-12 xl:col-span-8">
+        <div className="col-span-12 xl:col-span-6">
           <Card className="px-5 pb-5 pt-5 sm:px-6 sm:pt-6">
             <CardHeader
-              title="Map"
+              title="1 · 3D map"
+              subtitle="The robot SLAM's own 3D map and the LiDAR now"
+              right={<Badge tone={state.loc_running ? "success" : "light"} dot>{state.loc_running ? "SLAM localizing" : "SLAM not localizing"}</Badge>}
+            />
+            <Suspense fallback={<div className="map-canvas animate-pulse rounded-xl" style={{ height: "56vh" }} />}>
+              <SlamMap3D height="56vh" />
+            </Suspense>
+          </Card>
+        </div>
+
+        <div className="col-span-12 xl:col-span-6">
+          <Card className="px-5 pb-5 pt-5 sm:px-6 sm:pt-6">
+            <CardHeader
+              title="2 · 2D map"
               subtitle={source === "live" ? "Live map from the robot (mapping in progress)" : state.working.id ? `${state.working.name} · working map` : "No working map yet"}
               right={
                 <div className="w-[220px]">
@@ -166,6 +182,7 @@ export function Dashboard() {
               rooms={source === "live" ? [] : rooms}
               target={trip?.room}
               scan={source !== "live" && lidar.overlay && !lidar.manual ? lidar.overlay : null}
+              maxH="56vh"
               empty={
                 <Empty icon={<MapIcon className="h-6 w-6" />} title="No map to show">
                   Build one in Mapping, then set it as the working map.
@@ -221,8 +238,8 @@ export function Dashboard() {
           </Card>
         </div>
 
-        <div className="col-span-12">
-          <Card className="overflow-hidden px-4 pb-3 pt-4 sm:px-6">
+        <div className="col-span-12 xl:col-span-8">
+          <Card className="h-full overflow-hidden px-4 pb-3 pt-4 sm:px-6">
             <CardHeader
               title="Recent commands"
               subtitle="Everything this console sent to the robot (this session)"

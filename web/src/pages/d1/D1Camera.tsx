@@ -7,8 +7,15 @@ type Overlay = {
   policy_zone?: number[] | null; person_alert_zone?: number[] | null;
 };
 
-// same colours as the D1 dashboard's own overlay
-const KIND: Record<string, string> = { object: "#dd79ff", target: "#65f0e6", red: "#ff536b", orange: "#ffad4f", visitor: "#74c8ff" };
+// pastel versions of the D1 dashboard's own overlay colours (the user, 2026-12-20), dark text on the tags
+const KIND: Record<string, string> = { object: "#d8b4fe", target: "#99f6e4", red: "#fca5a5", orange: "#fdba74", visitor: "#bae6fd" };
+
+const overlap = (a: number[], b: number[]) => {
+  const w = Math.max(0, Math.min(a[2], b[2]) - Math.max(a[0], b[0]));
+  const h = Math.max(0, Math.min(a[3], b[3]) - Math.max(a[1], b[1]));
+  const u = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - w * h;
+  return u > 0 ? (w * h) / u : 0;
+};
 
 /** The D1 camera (MJPEG straight from the D1 server) with the detection boxes drawn on top. Display only. */
 export function D1Camera({ url, stale }: { url: string; stale?: boolean }) {
@@ -49,6 +56,9 @@ export function D1Camera({ url, stale }: { url: string; stale?: boolean }) {
 
   const show = ov?.ready && (ov.age_seconds ?? 0) <= 1.5 && ov.width > 0;
   const s = show ? Math.max(ov!.width, ov!.height) / 640 : 1;
+  // the person the robot follows comes twice (as an object and as the target): draw them once, with the target's tag
+  const target = (ov?.items ?? []).find((it) => it.kind === "target");
+  const items = (ov?.items ?? []).filter((it) => !(target && it !== target && it.kind === "object" && overlap(it.box, target.box) > 0.8));
   return (
     <div className="relative overflow-hidden rounded-xl bg-gray-950">
       <img
@@ -67,13 +77,16 @@ export function D1Camera({ url, stale }: { url: string; stale?: boolean }) {
                 fill="none" stroke="#ffc66d" strokeWidth={3 * s} strokeDasharray={`${10 * s} ${8 * s}`} />
             ) : null,
           )}
-          {(ov!.items ?? []).map((it, i) => {
+          {items.map((it, i) => {
             const [x1, y1, x2, y2] = it.box;
             const c = KIND[it.kind] ?? KIND.object;
             const label = it.label ?? "";
+            const w = (it.kind === "target" ? 4.8 : 3) * s;
             return (
               <g key={i}>
-                <rect x={x1} y={y1} width={x2 - x1} height={y2 - y1} fill="none" stroke={c} strokeWidth={(it.kind === "target" ? 4.8 : 3) * s} />
+                {/* a thin dark edge under the pastel line keeps it visible on light backgrounds */}
+                <rect x={x1} y={y1} width={x2 - x1} height={y2 - y1} rx={6 * s} fill="none" stroke="rgba(0,0,0,0.35)" strokeWidth={w + 2 * s} />
+                <rect x={x1} y={y1} width={x2 - x1} height={y2 - y1} rx={6 * s} fill="none" stroke={c} strokeWidth={w} />
                 {label && (
                   <>
                     <rect x={x1} y={Math.max(0, y1 - 24 * s)} width={(label.length * 9 + 12) * s} height={23 * s} fill={c} />

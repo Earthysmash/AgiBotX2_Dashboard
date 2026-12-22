@@ -523,7 +523,9 @@ g = asyncio.run(svc_guard())
 check("call_service refuses a service outside its allow-list, before sending anything",
       "not allowed" in g.get("refused", "") and bridge_mod.SERVICES == {
           "/aimdk_5Fmsgs/srv/GetVolume", "/aimdk_5Fmsgs/srv/SetVolume", "/aimdk_5Fmsgs/srv/PlayTts",
-          "/aimdk_5Fmsgs/srv/SetMcPresetMotion", "/aimdk_5Fmsgs/srv/GetMicSourceRequest"}, str(g))   # Get: read only
+          "/aimdk_5Fmsgs/srv/SetMcPresetMotion", "/aimdk_5Fmsgs/srv/GetMicSourceRequest",    # Get: read only
+          # teleop (2026-12-20): the console's own input source only - test_teleop.py checks that guard
+          "/aimdk_5Fmsgs/srv/SetMcInputSource", "/aimdk_5Fmsgs/srv/GetCurrentInputSource"}, str(g))
 check("a connection that closed under a call comes back as RuntimeError (shown as a bridge error, not a crash)",
       "connection closed" in g.get("closed", "") and g["sent"] == 1 and g["pending"] == {}, str(g))
 check("lidar_empty_at is gone (nothing read it)", not hasattr(BridgeState(), "lidar_empty_at"))

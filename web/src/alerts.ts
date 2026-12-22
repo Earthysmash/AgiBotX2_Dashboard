@@ -211,3 +211,25 @@ export function useD1Alerts() {
     s.events = ids;
   }, [active, events, notify]);
 }
+
+/** Visitor screening: a toast when someone rises to orange (face mostly hidden) - only events that appear after the
+ *  page opened. Yellow is only noted on the Screening page; red rings the banner (RedAlertBanner) instead. */
+export function useScreeningAlerts() {
+  const { state, notify } = useApp();
+  const seen = useRef<Set<string> | null>(null);
+  const recent = state?.screening?.recent;
+  useEffect(() => {
+    if (!recent) return;
+    if (seen.current) {
+      for (const e of recent) {
+        if (seen.current.has(e.id) || e.tier !== "orange") continue;
+        notify("warning", {
+          title: "Screening: orange - face mostly hidden",
+          reason: `Wearing: ${e.items.join(", ") || "-"}`,
+          hint: "Ask a staff member to check. The picture is in D1 → Screening → Events.",
+        });
+      }
+    }
+    seen.current = new Set([...(seen.current ?? []), ...recent.map((e) => e.id)]);
+  }, [recent, notify]);
+}

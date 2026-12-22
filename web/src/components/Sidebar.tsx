@@ -1,4 +1,4 @@
-import { Bot, Cctv, ConciergeBell, Gamepad2, Gauge, Images, LayoutGrid, Map as MapIcon, MessageSquareText, MoreHorizontal, Route, ScrollText, Settings, ShieldAlert, Wrench } from "lucide-react";
+import { Bot, Cctv, ConciergeBell, Gamepad2, Gauge, Images, LayoutGrid, Map as MapIcon, MessageSquareText, MoreHorizontal, Radar, Route, ScanFace, ScrollText, Settings, ShieldAlert, Wrench } from "lucide-react";
 import type { RobotId } from "../api";
 import { useApp } from "../context";
 import { useD1 } from "../d1";
@@ -6,8 +6,8 @@ import { ROBOT_IDS, ROBOTS, useSwitchRobot } from "../robots";
 import { cx } from "../util";
 
 export type PageId =
-  | "dashboard" | "mapping" | "navigation" | "reception" | "assistant" | "sensors" | "joints" | "activity" | "settings"
-  | "d1" | "d1-control" | "d1-events" | "d1-survey" | "d1-setup";
+  | "dashboard" | "mapping" | "onprem" | "navigation" | "teleop" | "reception" | "assistant" | "sensors" | "joints" | "activity" | "settings"
+  | "d1" | "d1-control" | "d1-events" | "d1-screening" | "d1-survey" | "d1-setup";
 
 type NavGroup = { group: string; items: { id: PageId; label: string; Icon: typeof Bot }[] }[];
 
@@ -18,7 +18,9 @@ export const NAV: Record<RobotId, NavGroup> = {
       items: [
         { id: "dashboard", label: "Dashboard", Icon: LayoutGrid },
         { id: "mapping", label: "Mapping", Icon: MapIcon },
+        { id: "onprem", label: "On-Prem", Icon: Radar },
         { id: "navigation", label: "Navigation", Icon: Route },
+        { id: "teleop", label: "Teleop", Icon: Gamepad2 },
         { id: "reception", label: "Reception", Icon: ConciergeBell },
         { id: "assistant", label: "Assistant", Icon: MessageSquareText },
         { id: "sensors", label: "Sensors", Icon: Cctv },
@@ -38,8 +40,9 @@ export const NAV: Record<RobotId, NavGroup> = {
       group: "Menu",
       items: [
         { id: "d1", label: "Dashboard", Icon: LayoutGrid },
-        { id: "d1-control", label: "Control", Icon: Gamepad2 },
+        { id: "d1-control", label: "Teleop", Icon: Gamepad2 },
         { id: "d1-events", label: "Events", Icon: ShieldAlert },
+        { id: "d1-screening", label: "Screening", Icon: ScanFace },
         { id: "d1-survey", label: "Survey", Icon: Images },
       ],
     },
@@ -110,6 +113,14 @@ export function Sidebar({ page, open, mobileOpen, onHover, onNavigate }: {
     if (robot === "d1") {
       if (id === "d1-control" && m?.requested) return { text: "Armed", cls: TONE.red };
       if (id === "d1-events" && (d1.events?.pending ?? 0) > 0) return { text: String(d1.events?.pending), cls: TONE.amber };
+      if (id === "d1-screening") {
+        const sc = state.screening;
+        if (sc?.alerts.length) return { text: "Red", cls: TONE.red };
+        const flagged = (sc?.now.yellow ?? 0) + (sc?.now.orange ?? 0);
+        if (sc?.on && flagged) return { text: String(flagged), cls: TONE.amber };
+        if (sc?.on) return { text: "On", cls: TONE.green };
+        return null;
+      }
       if (id === "d1-setup" && d1.service?.running) return { text: "On", cls: TONE.green };
       if (id === "d1" && d1.health && !d1.health.stale) return { text: "Live", cls: TONE.green };
       return null;

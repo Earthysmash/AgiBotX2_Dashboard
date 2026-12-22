@@ -6,6 +6,7 @@ import { LEGEND, Legend, MapView, type PoseInput } from "../components/MapView";
 import { Modal } from "../components/Overlays";
 import { PoseModal } from "../components/PoseForm";
 import { Badge, Button, Card, CardHeader, Empty, IconButton, Input, Label, PageHeader, Segmented, type Tone } from "../components/ui";
+import { mapServiceOff, OnPremGo } from "../components/OnPremGo";
 import { errorToast, useApp } from "../context";
 import { cx, fmtSecs } from "../util";
 
@@ -141,6 +142,11 @@ export function Navigation() {
   return (
     <>
       <PageHeader title="Navigation" />
+      {mapServiceOff(state) && (
+        <div className="mb-4 md:mb-6">
+          <OnPremGo />
+        </div>
+      )}
       <div className="grid grid-cols-12 gap-4 md:gap-6">
         <div className="col-span-12 space-y-4 md:space-y-6 xl:col-span-4">
           <Card className="p-5 sm:p-6">

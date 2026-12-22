@@ -180,6 +180,9 @@ def main():
     ap.add_argument("--port", type=int, default=8790)
     ap.add_argument("--mapping", action="store_true", help="simulate a mapping run (live map)")
     ap.add_argument("--fail-mapping", action="store_true", help="Start mapping fails with the robot's real HTTP 404 answer")
+    ap.add_argument("--real-d1", action="store_true",
+                    help="use the real D1 server code (D1 -> Setup starts it on :8080) - give it a test camera such as "
+                         "tools\\screening\\fake_camera.py as its source, never the robot's")
     args = ap.parse_args()
 
     tmp = Path(tempfile.mkdtemp(prefix="x2demo_"))
@@ -237,7 +240,10 @@ def main():
     threading.Thread(target=feed, daemon=True).start()
 
     print(f"DEMO (no robot): http://127.0.0.1:{args.port}  map: {m['name']} (generated)", flush=True)
-    d1 = DemoD1(cfg, ROOT / "d1", tmp / "d1-server.log")
+    d1 = (D1Service if args.real_d1 else DemoD1)(cfg, ROOT / "d1", tmp / "d1-server.log")
+    if args.real_d1:
+        cfg["d1_source"] = "http://127.0.0.1:8554/stream.mjpg"      # tools\screening\fake_camera.py, not the robot
+        print("demo: real D1 server code, camera = fake_camera.py at :8554 (start it first)", flush=True)
     uvicorn.run(create_app(cfg, api, robot, log, routes=route_store, d1=d1), host="127.0.0.1", port=args.port, log_level="warning")
 
 

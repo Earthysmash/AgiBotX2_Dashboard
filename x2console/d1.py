@@ -2,9 +2,12 @@
 
 The D1 software in ..\\d1 (by the user, already working with the official SDK) is used UNCHANGED:
 - this module starts/stops the D1 PC server exactly as d1\\RUN_FOLLOW_TH.md does (live_demo.py / detect_web.py);
-- the console relays only a small allow-list of D1 HTTP calls (status, event review, survey capture, STOP);
-- arming, follow, teleop, stand-up and special actions happen only in the D1's own panel (dashboard.html),
-  which the console shows as-is. The robot-side bridge (robot_follow.py) keeps talking to the same server/port.
+- the console relays only an allow-list of D1 HTTP calls: status, event review, survey capture, and motion through
+  the D1 server's own interlock (motion_status.py) - STOP, Follow/Teleop mode, arm, stand-up and hold-to-drive
+  velocities, within TELEOP_MAX. The D1 server still checks every one of them (bridge READY, robot mode, deadman,
+  0.35 s command lifetime) and the robot-side bridge (robot_follow.py) sends them with the SDK's high-level move();
+- special actions (jump, backflip, two-leg stand, recovery) stay in the D1's own panel (dashboard.html).
+Read-only mode (Settings) lets only STOP through.
 """
 import json
 import os
@@ -30,8 +33,46 @@ READ_PATHS = re.compile(r"^/(health|api/target|api/overlay|api/events|api/survey
 POST_PATHS = {
     re.compile(r"^/api/events/[0-9a-f]{32}/review$"): "X-D1-Review",
     re.compile(r"^/api/survey/capture$"): "X-D1-Survey",
-    re.compile(r"^/api/motion$"): "X-D1-Motion",          # body must be {"action": "stop"} - checked below
+    re.compile(r"^/api/motion$"): "X-D1-Motion",          # stop / start / select_mode - checked in motion_check()
+    re.compile(r"^/api/teleop$"): "X-D1-Motion",          # hold-to-drive velocity and stand-up - checked too
 }
+# The console's own cap on teleop velocity (forward, sideways, turn) - the D1 server allows 1.0 on each; the
+# robot-side bridge hands them to the SDK's move() as they are.
+TELEOP_MAX = (0.8, 0.6, 0.8)
+
+
+def motion_check(path, body, read_only=False):
+    """Why the console won't relay this motion call (None: it may). The D1 server checks it again."""
+    if not isinstance(body, dict):
+        return "Expected a JSON object"
+    action = body.get("action")
+    if path == "/api/motion":
+        if action == "stop":
+            return None                                   # STOP always goes through, read-only or not
+        if action not in ("start", "select_mode"):
+            return "The console sends STOP, arm and the Follow/Teleop choice; anything else stays in the D1 panel"
+        if action == "select_mode" and body.get("mode") not in ("follow", "teleop"):
+            return "Mode must be follow or teleop"
+    elif action == "motion":
+        return "Special motions (jump, backflip, two-leg stand, recovery) stay in the D1 panel"
+    elif action is not None and action != "stand":
+        return "Unknown teleop action"
+    elif action is None:
+        cmd = body.get("command")
+        if type(body.get("deadman")) is not bool:
+            return "deadman must be true or false"
+        if (not isinstance(cmd, list) or len(cmd) != 3 or
+                any(type(v) not in (int, float) or v != v or v in (float("inf"), float("-inf")) for v in cmd)):
+            return "command must be three numbers: forward, sideways, turn"
+        if any(abs(v) > m + 1e-9 for v, m in zip(cmd, TELEOP_MAX)):
+            return f"Faster than the console allows (forward {TELEOP_MAX[0]}, sideways {TELEOP_MAX[1]}, turn {TELEOP_MAX[2]})"
+        if not body["deadman"] and any(cmd):
+            return "A released deadman must come with a zero command"
+        if not body["deadman"]:
+            return None                                   # releasing the keys stops: let it through even read-only
+    if read_only:
+        return "Read-only mode is on (Settings): the console sends only STOP to the D1"
+    return None
 MODES = {
     # mode: (script, extra args) - the commands from d1\RUN_FOLLOW_TH.md / README.md
     "full": ("live_demo.py", []),                         # people/objects + weapon model (models/best.pt)
@@ -231,8 +272,10 @@ class D1Service:
             header = next((h for rx, h in POST_PATHS.items() if rx.match(path)), None)
             if not header:
                 raise D1Error(f"The console does not relay POST {path} - use the D1 panel", 403)
-            if path == "/api/motion" and (not isinstance(body, dict) or body.get("action") != "stop"):
-                raise D1Error("The console only sends STOP to the D1; arm/teleop/special actions stay in the D1 panel", 403)
+            if path in ("/api/motion", "/api/teleop"):
+                why = motion_check(path, body, bool(self.cfg.get("read_only")))
+                if why:
+                    raise D1Error(why, 403)
             headers = {header: "1", "Content-Type": "application/json"}
         data = json.dumps(body or {}).encode() if method == "POST" else None
         req = urllib.request.Request(self.base() + path, data=data, method=method, headers=headers)

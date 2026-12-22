@@ -7,16 +7,20 @@ What goes over it:
   always the chest LiDAR (2 Hz down-sampled), the robot's SLAM pose (/slam/localization/odometry), its navigation task
   replies and its speaker volume; while something asks for them, the 5 head cameras (Sensors page, face greeting
   check), the joint and motor states (Joints page), the robot's planned routes (a trip on a map with virtual walls),
-  its speech status (after the console made it speak) and the microphones (the listening test). Subscriptions stay
-  open while wanted (no subscribe/unsubscribe churn on the robot's ROS).
+  its speech status (after the console made it speak), the microphones (the listening test) and the SLAM's own 3D
+  map (Dashboard 3D view, slam3d.py). Subscriptions stay open while wanted (no subscribe/unsubscribe churn on the
+  robot's ROS).
 - stream_topics() / record_audio() open a connection of their own: the microphones and the robot's speech status
   (voice commands, listening test) and the head-centre camera (face greeting).
 - call_service() calls the robot's ROS 2 services, only those in SERVICES: GetVolume / SetVolume (speaker volume),
-  PlayTts (the robot speaks) and SetMcPresetMotion (the optional greeting bow or wave - the server sends it only in
-  Stable Stand and at most every 10 min). Any other service is refused.
+  PlayTts (the robot speaks), SetMcPresetMotion (the optional greeting bow or wave - the server sends it only in
+  Stable Stand and at most every 10 min), and SetMcInputSource / GetCurrentInputSource for teleop.py - for the
+  console's own input source TELEOP_SOURCE only. Any other service is refused.
 - publish_reloc_pose(): AgiBot's documented relocalization from a pose - one string on /integrated_command and one
-  pose on /relocalization_pose, after the operator confirmed it in the console. Nothing else is published.
-Joint, kinematics and walking commands are never sent.
+  pose on /relocalization_pose, after the operator confirmed it in the console.
+- teleop.py (a connection of its own): the walking velocity on /aima/mc/locomotion/velocity, only after the operator
+  enabled teleop and only while they hold a drive key. Nothing else is published.
+Joint and kinematics commands are never sent.
 """
 import asyncio
 import json
@@ -61,6 +65,11 @@ PATH_TOPICS = ("/path", "/path_local", "/hybrid_astar_path",
                "/root/ros2_bridge_node/planner_server_ros_node/GridBasedAstar/path",
                "/root/ros2_bridge_node/planner_server_ros_node/GridBased/path")
 PATH_PERIOD = 0.5
+# The robot SLAM's own 3D map (sensor_msgs/PointCloud2, latched: TRANSIENT_LOCAL / BEST_EFFORT, from aimrt_slam_node;
+# topic list 2026-11-20). Its relocalization matches the LiDAR against this "global map" with NDT. Subscribed only
+# while the Dashboard's 3D view asks (MAP3D_HOLD); the last one is kept. Not offered when the SLAM doesn't run.
+MAP_CLOUD = "/reloc/map_cloud"
+MAP3D_HOLD, MAP3D_PERIOD = 30.0, 2.0
 # Voice test (Assistant page): what the robot is saying, and its raw microphones while a listening test records.
 TTS_STATUS = "/interaction/tts_status"   # aimdk_msgs/TtsStatus: text, trace_id, status (1 begin, 2 playing, 3 end, 4 stop, 5 error)
 MIC_TOPIC = "/aima/hal/audio/capture"    # aimdk_msgs/AudioCapture: 16 kHz S16LE, 4 mics + 2 speaker refs, 30 ms chunks (12-14)
@@ -71,9 +80,13 @@ MIC_MAX_S = 20.0
 # audio_vad_state 1 begin / 2 processing / 3 end, audio_data). It only flows while the robot's own assistant listens.
 ROBOT_AUDIO = "/agent/process_audio_output"
 # The only robot services call_service() may call
+SET_INPUT_SOURCE = "/aimdk_5Fmsgs/srv/SetMcInputSource"
 SERVICES = {"/aimdk_5Fmsgs/srv/GetVolume", "/aimdk_5Fmsgs/srv/SetVolume", "/aimdk_5Fmsgs/srv/PlayTts",
             "/aimdk_5Fmsgs/srv/SetMcPresetMotion",
-            "/aimdk_5Fmsgs/srv/GetMicSourceRequest"}   # read only: which mic the robot uses (0 built-in, else external)
+            "/aimdk_5Fmsgs/srv/GetMicSourceRequest",   # read only: which mic the robot uses (0 built-in, else external)
+            SET_INPUT_SOURCE,                          # teleop: register / enable / disable TELEOP_SOURCE only
+            "/aimdk_5Fmsgs/srv/GetCurrentInputSource"} # read only: which input source drives the robot now
+TELEOP_SOURCE = "sdk_x2_console"   # the console's walking input source (never the robot's own: rc, app_proxy, pnc ...)
 RETRY_S = 15.0                 # reconnect this long after the bridge went away (at once when Settings changes the URL)
 KICKED_WAIT_S = 60.0           # after another viewer took the bridge over: leave it to them this long
 
@@ -84,7 +97,11 @@ class BridgeState:
         self.frames = {}          # camera name -> (jpeg bytes, time)
         self.lidar = None         # (list of (x, y, z), time, frame_id) - last LiDAR frame that had points
         self.scan2d = None        # (list of (x, y) in the level body frame, time, the robot's SLAM pose then or None)
-        self.slam_pose = None     # {"x", "y", "yaw", "q", "at"}: the robot's own estimate on its working map
+        self.lidar_pose = None    # the robot's SLAM pose (as slam_pose) when that LiDAR frame arrived, or None
+        self.slam_pose = None     # {"x", "y", "z", "yaw", "q", "frame", "at"}: the robot's own estimate on its working map
+        self.map_cloud = None     # {"points": float32 (n, 3), "frame", "key", "at"}: the SLAM's 3D map (MAP_CLOUD)
+        self.map_offered = False  # the bridge offers MAP_CLOUD (the robot's SLAM runs)
+        self.map3d_wanted_until = 0.0
         self.connected_at = 0.0   # when the current bridge session started
         self.camera_wanted_until = 0.0  # the Sensors page asked for camera frames until then
         self.robot_topics = 0
@@ -344,7 +361,7 @@ async def _session(ws, state: BridgeState, still_current=lambda: True):
     by_sid = {}              # subscription id -> channel
     last = {}                # topic -> when the last kept message arrived
     decoders, next_id = {}, 1
-    wanted = (set(CAMERAS.values()) | {LIDAR, SLAM_POSE, PNC_REPLY, VOLUME_TOPIC, TTS_STATUS, MIC_TOPIC, ROBOT_AUDIO}
+    wanted = (set(CAMERAS.values()) | {LIDAR, SLAM_POSE, PNC_REPLY, VOLUME_TOPIC, TTS_STATUS, MIC_TOPIC, ROBOT_AUDIO, MAP_CLOUD}
               | set(JOINT_TOPICS.values()) | set(MOTOR_TOPICS) | set(PATH_TOPICS))
     group_of = {v: k for k, v in JOINT_TOPICS.items()}
     by_topic = {v: k for k, v in CAMERAS.items()}
@@ -371,7 +388,8 @@ async def _session(ws, state: BridgeState, still_current=lambda: True):
                         | (set(JOINT_TOPICS.values()) | set(MOTOR_TOPICS) if time.time() < state.joints_wanted_until else set())
                         | (set(PATH_TOPICS) if time.time() < state.paths_wanted_until else set())
                         | ({TTS_STATUS} if time.time() < state.tts_wanted_until else set())
-                        | ({MIC_TOPIC, ROBOT_AUDIO} if time.time() < state.mic_wanted_until else set()))
+                        | ({MIC_TOPIC, ROBOT_AUDIO} if time.time() < state.mic_wanted_until else set())
+                        | ({MAP_CLOUD} if time.time() < state.map3d_wanted_until else set()))
                 new, gone = [], []
                 for topic, c in list(wanted_ch.items()):
                     if topic in want and topic not in active:
@@ -427,6 +445,7 @@ async def _session(ws, state: BridgeState, still_current=lambda: True):
                             del wanted_ch[c["topic"]]
                             if c["topic"] in active:            # the bridge dropped it: nothing to unsubscribe
                                 by_sid.pop(active.pop(c["topic"]), None)
+                state.map_offered = MAP_CLOUD in wanted_ch
                 if state.status == "connected" and time.time() - connected_at > 6 and state.robot_topics == 0:
                     state.status = "no robot topics"
                 continue
@@ -444,7 +463,7 @@ async def _session(ws, state: BridgeState, still_current=lambda: True):
             topic, now = c["topic"], time.time()
             period = (0.0 if topic in (PNC_REPLY, VOLUME_TOPIC, TTS_STATUS, MIC_TOPIC, ROBOT_AUDIO) else SLAM_PERIOD if topic == SLAM_POSE
                       else JOINT_PERIOD if topic in group_of else MOTOR_PERIOD if topic in MOTOR_TOPICS
-                      else PATH_PERIOD if topic in PATH_TOPICS else FRAME_PERIOD)
+                      else PATH_PERIOD if topic in PATH_TOPICS else MAP3D_PERIOD if topic == MAP_CLOUD else FRAME_PERIOD)
             if now - last.get(topic, 0.0) < period:
                 continue                                        # keep one per period, drop the rest unread
             last[topic] = now
@@ -463,6 +482,7 @@ async def _session(ws, state: BridgeState, still_current=lambda: True):
                 if pts:
                     state.lidar = (pts, now, msg.get("header", {}).get("frame_id", ""))
                     sp = state.slam_pose if state.slam_pose and now - state.slam_pose["at"] < 5 else None
+                    state.lidar_pose = sp
                     # the robot's pose of this moment goes with the sweep: one sweep a second is kept, and placed at
                     # the newest pose a walking, turning robot's sweep landed in open space (robot test 2026-12-16)
                     state.scan2d = (level_scan(pts, sp["q"] if sp else None), now,
@@ -494,11 +514,20 @@ async def _session(ws, state: BridgeState, still_current=lambda: True):
             elif topic == SLAM_POSE:
                 pp, o = msg["pose"]["pose"]["position"], msg["pose"]["pose"]["orientation"]
                 q = (o["x"], o["y"], o["z"], o["w"])
-                state.slam_pose = {"x": pp["x"], "y": pp["y"], "yaw": yaw_of(q), "q": q, "at": now}
+                state.slam_pose = {"x": pp["x"], "y": pp["y"], "z": pp.get("z", 0.0), "yaw": yaw_of(q), "q": q,
+                                   "frame": (msg.get("header") or {}).get("frame_id", ""), "at": now}
+            elif topic == MAP_CLOUD:
+                from .slam3d import cloud_array                 # numpy: loaded when a 3D map first arrives
+                pts3 = cloud_array(msg)
+                if len(pts3):
+                    hdr = msg.get("header") or {}
+                    st = hdr.get("stamp") or {}
+                    state.map_cloud = {"points": pts3, "frame": hdr.get("frame_id", ""), "at": now,
+                                       "key": f"{st.get('sec', 0)}.{st.get('nanosec', 0):09d}:{len(pts3)}:{now:.0f}"}
             state.status = "live"
     finally:
         tick.cancel()
-        state.ws = None
+        state.ws, state.map_offered = None, False
         for fut in state.pending.values():
             if not fut.done():
                 fut.set_exception(RuntimeError("the camera bridge disconnected"))
@@ -522,6 +551,8 @@ async def call_service(state: BridgeState, name, request, timeout=6.0):
     the service, the connection fails, or the robot refuses or doesn't answer."""
     if name not in SERVICES:
         raise RuntimeError(f"{name} is not allowed by this console")
+    if name == SET_INPUT_SOURCE and ((request or {}).get("input_source") or {}).get("name") != TELEOP_SOURCE:
+        raise RuntimeError(f"this console only registers its own input source ({TELEOP_SOURCE})")
     ws, svc = state.ws, state.services.get(name)
     if ws is None:
         raise RuntimeError("the camera bridge is not connected")

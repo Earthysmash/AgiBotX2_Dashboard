@@ -1,5 +1,6 @@
 // AgiBot D1 EDU: types and a shared poller for the user's D1 server (relayed by the console at /api/d1/x/...).
-// Motion (arm / follow / teleop / special actions) is only in the D1's own panel - the console reads, reviews and STOPs.
+// Motion goes through the D1 server's own interlock: the console's Teleop page arms, picks Follow/Teleop, stands the D1
+// up and sends hold-to-drive commands (components/D1TeleopPanel.tsx); special actions stay in the D1's own panel.
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { getJSON, send } from "./api";
 import { useApp } from "./context";

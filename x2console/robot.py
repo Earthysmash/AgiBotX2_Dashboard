@@ -66,6 +66,8 @@ class Robot:
 
     def _api_problem(self):
         short = errors.explain(self.api_error).get("short")
+        if short and "license" in short:          # the UI puts an On-Prem button here: our own maps need no licence
+            return f"Robot {short[0].lower()}{short[1:]}"
         return f"Robot {short[0].lower()}{short[1:]} - see the Dashboard" if short else f"Robot API not reachable {self.api_error}"
 
     def _fresh_fit(self):
