@@ -9,7 +9,11 @@ import { Dashboard } from "./pages/Dashboard";
 import { Localization } from "./pages/Localization";
 import { Mapping } from "./pages/Mapping";
 import { Recordings } from "./pages/Recordings";
-import { cx, EMBEDDED, fromConsole } from "./util";
+import { cx, EMBEDDED, EMBED_VIEW, fromConsole } from "./util";
+import { lazy, Suspense } from "react";
+import { MapCanvas } from "./components/MapCanvas";
+
+const Map3D = lazy(() => import("./components/Map3D").then((m) => ({ default: m.Map3D })));
 
 const VIEWS: Record<PageId, ComponentType> = { dashboard: Dashboard, mapping: Mapping, localization: Localization, recordings: Recordings };
 
@@ -45,6 +49,14 @@ export default function App() {
   }, []);
 
   const Page = VIEWS[page];
+  // one view alone, for a card of the console (Dashboard, Reception): the map with the robot, or the 3D point map
+  if (EMBEDDED && EMBED_VIEW === "map") return <MapCanvas height="calc(100vh - 44px)" />;
+  if (EMBEDDED && EMBED_VIEW === "3d")
+    return (
+      <Suspense fallback={null}>
+        <Map3D height="calc(100vh - 44px)" />
+      </Suspense>
+    );
   if (EMBEDDED)
     return (
       <div className="min-h-screen">
