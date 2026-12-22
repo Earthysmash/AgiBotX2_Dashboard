@@ -20,6 +20,9 @@ DEFAULTS = {
     "bridge_url": "ws://10.0.1.40:8765",
     # Route planning: "console" = A* on the PC, via-points sent one by one; "robot" = goal sent straight to the robot
     "planner": "console",
+    # "onprem" = maps, the robot's place and trips from X2 On-Prem (no AgiBot map licence needed);
+    # "agibot" = the robot's own map service, SLAM and navigation
+    "slam": "onprem",
     "plan_inflate_m": 0.45,           # keep the route this far from walls (X2 footprint radius ~0.39 m + margin)
     "plan_via_max_m": 10.0,           # longest straight leg between via-points (the robot pauses at each one)
     # Navigation speed / arrival radius are NOT configurable: the HTTP PlanningNaviToPose2D request has no field

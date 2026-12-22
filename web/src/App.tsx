@@ -17,8 +17,6 @@ import { D1Screening } from "./pages/d1/D1Screening";
 import { D1Setup } from "./pages/d1/D1Setup";
 import { D1Survey } from "./pages/d1/D1Survey";
 import { Dashboard } from "./pages/Dashboard";
-import { Mapping } from "./pages/Mapping";
-import { Navigation } from "./pages/Navigation";
 import { Reception } from "./pages/Reception";
 import { Sensors } from "./pages/Sensors";
 import { Settings } from "./pages/Settings";
@@ -29,8 +27,6 @@ import { cx } from "./util";
 
 const PAGES: Record<PageId, ComponentType> = {
   dashboard: Dashboard,
-  mapping: Mapping,
-  navigation: Navigation,
   onprem: OnPrem,
   teleop: Teleop,
   reception: Reception,

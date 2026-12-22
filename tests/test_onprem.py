@@ -43,7 +43,7 @@ def free_port():
 
 
 FAKE = '''import argparse, http.server, json
-ap = argparse.ArgumentParser(); ap.add_argument("--no-browser", action="store_true"); ap.add_argument("--port", type=int, default=8785)
+ap = argparse.ArgumentParser(); ap.add_argument("--no-browser", action="store_true"); ap.add_argument("--port", type=int, default=8785); ap.add_argument("--console")
 a = ap.parse_args()
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -222,6 +222,25 @@ check("Go with Teleop on: On-Prem walks there, asked with its own header", code 
 app2.state.teleop.state = "off"
 code, r = call("POST", "/api/onprem/nav/stop", {"X-X2-Console": "1"})
 check("Stop reaches On-Prem", code == 200 and seen["stop"] == 1, f"{code} {r}")
+
+# ------------------------------------------------------------------ the console in On-Prem mode (slam = "onprem")
+import asyncio  # noqa: E402
+
+asyncio.run(robot.poll_onprem())
+check("On-Prem mode by default: the map and the robot's place come from On-Prem", robot.onprem_mode()
+      and robot.working == "onprem:Lab" and robot.localization()["id"] == "onprem:Lab", f"{robot.working} {robot.localization()}")
+check("... On-Prem's waypoints are the console's rooms (voice commands)", [r["name"] for r in robot.rooms.list(robot.working)] == ["Desk"])
+code, st = call("GET", "/api/state")
+texts = [r["text"] for r in st.get("readiness", [])]
+check("readiness: On-Prem, its map, the robot found on it - no AgiBot map service", code == 200 and "Map: Lab" in texts
+      and any("found on Lab" in t for t in texts) and not any("Robot API" in t for t in texts), str(texts))
+conf = {"X-X2-Console": "1", "X-X2-Confirm": "yes"}
+code, r = call("POST", "/api/cmd/navigate", conf)
+check("AgiBot's navigation and map commands: refused, pointing to On-Prem", code == 410 and "On-Prem" in r.get("error", ""), f"{code} {r.get('error')}")
+code, r = call("POST", "/api/cmd/start-mapping", conf)
+check("... mapping too", code == 410, str(code))
+code, r = call("POST", "/api/cmd/nav-cancel", conf)
+check("STOP stops On-Prem's trip", code == 200 and seen["stop"] == 2, f"{code} {r}")
 srv.should_exit = True
 
 print(f"\n{sum(RESULTS)}/{len(RESULTS)} passed")

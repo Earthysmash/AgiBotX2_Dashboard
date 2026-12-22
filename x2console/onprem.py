@@ -81,6 +81,7 @@ class OnPrem:
             raise RuntimeError(f"X2 On-Prem is not at {self.folder()} (no run.py) - set onprem_dir in data\\config.json")
         port = self.url().rsplit(":", 1)[-1]
         cmd = [self.python(), "-u", str(run), "--no-browser"] + (["--port", port] if port.isdigit() else [])
+        cmd += ["--console", f"http://127.0.0.1:{int(self.cfg.get('port') or 8780)}"]    # its trips walk through this console
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         self.proc = subprocess.Popen(cmd, cwd=self.folder(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                      encoding="utf-8", errors="replace", bufsize=1, creationflags=flags,
@@ -135,6 +136,25 @@ class OnPrem:
         }
 
 
+class OnPremRooms:
+    """The console's waypoint list, with On-Prem's waypoints for the map On-Prem follows the robot on (map ids
+    "onprem:<name>"); anything else - and adding, renaming, deleting - goes to the console's own store."""
+
+    def __init__(self, store, robot):
+        self.store, self.robot = store, robot
+
+    def list(self, map_id):
+        if str(map_id or "").startswith("onprem:"):
+            if map_id != self.robot.working:
+                return []
+            return [{"name": w["name"], "x": w["x"], "y": w["y"], "yaw": w.get("yaw", 0.0)}
+                    for w in (self.robot.onprem or {}).get("waypoints") or []]
+        return self.store.list(map_id)
+
+    def __getattr__(self, name):
+        return getattr(self.store, name)
+
+
 def add_routes(app, cfg, log, ApiError, ok, onprem=None):
     """GET /api/onprem, POST /api/onprem/start, POST /api/onprem/stop."""
     import asyncio
@@ -175,6 +195,24 @@ def add_routes(app, cfg, log, ApiError, ok, onprem=None):
         return {"running": True, "map": loc.get("map"), "status": loc.get("status"), "waypoints": st.get("waypoints") or [],
                 "job": st.get("nav"), "teleop": teleop}
 
+    async def go(name):
+        """Switch Teleop on if it isn't (the trip drives through it), then On-Prem walks to the waypoint."""
+        tp = getattr(app.state, "teleop", None)
+        if tp is None:
+            raise ApiError(409, "Teleop isn't available in this console")
+        if tp.state != "on":
+            try:
+                await tp.enable()
+            except RuntimeError as exc:
+                raise ApiError(409, f"Can't drive from this PC: {exc}") from exc
+        try:
+            return await asyncio.to_thread(svc.call, "POST", "/api/nav/go", {"name": name})
+        except RuntimeError as exc:
+            log.add("FAILED", f"On-Prem Go to {name}: {exc}")
+            raise ApiError(409, str(exc)) from exc
+
+    app.state.onprem_go = go
+
     @app.post("/api/onprem/nav/go")
     async def onprem_nav_go(request: Request):
         """Operator-confirmed: switch Teleop on if it isn't (the trip drives through it), then On-Prem walks there."""
@@ -185,21 +223,8 @@ def add_routes(app, cfg, log, ApiError, ok, onprem=None):
         except ValueError:
             d = {}
         name = str((d or {}).get("name") or "")
-        tp = getattr(app.state, "teleop", None)
-        if tp is None:
-            raise ApiError(409, "Teleop isn't available in this console")
         log.add("COMMAND", f"On-Prem Go to {name}")
-        if tp.state != "on":
-            try:
-                await tp.enable()
-            except RuntimeError as exc:
-                raise ApiError(409, f"Can't drive from this PC: {exc}") from exc
-        try:
-            r = await asyncio.to_thread(svc.call, "POST", "/api/nav/go", {"name": name})
-        except RuntimeError as exc:
-            log.add("FAILED", f"On-Prem Go to {name}: {exc}")
-            raise ApiError(409, str(exc)) from exc
-        return ok(f"Walking to {name}", job=r)
+        return ok(f"Walking to {name}", job=await go(name))
 
     @app.post("/api/onprem/nav/stop")
     async def onprem_nav_stop():

@@ -1,4 +1,4 @@
-import { Bot, Cctv, ConciergeBell, Gamepad2, Gauge, Images, LayoutGrid, Map as MapIcon, MessageSquareText, MoreHorizontal, Radar, Route, ScanFace, ScrollText, Settings, ShieldAlert, Wrench } from "lucide-react";
+import { Bot, Cctv, ConciergeBell, Gamepad2, Gauge, Images, LayoutGrid, MessageSquareText, MoreHorizontal, Radar, ScanFace, ScrollText, Settings, ShieldAlert, Wrench } from "lucide-react";
 import type { RobotId } from "../api";
 import { useApp } from "../context";
 import { useD1 } from "../d1";
@@ -6,7 +6,7 @@ import { ROBOT_IDS, ROBOTS, useSwitchRobot } from "../robots";
 import { cx } from "../util";
 
 export type PageId =
-  | "dashboard" | "mapping" | "onprem" | "navigation" | "teleop" | "reception" | "assistant" | "sensors" | "joints" | "activity" | "settings"
+  | "dashboard" | "onprem" | "teleop" | "reception" | "assistant" | "sensors" | "joints" | "activity" | "settings"
   | "d1" | "d1-control" | "d1-events" | "d1-screening" | "d1-survey" | "d1-setup";
 
 type NavGroup = { group: string; items: { id: PageId; label: string; Icon: typeof Bot }[] }[];
@@ -17,9 +17,7 @@ export const NAV: Record<RobotId, NavGroup> = {
       group: "Menu",
       items: [
         { id: "dashboard", label: "Dashboard", Icon: LayoutGrid },
-        { id: "mapping", label: "Mapping", Icon: MapIcon },
-        { id: "onprem", label: "On-Prem", Icon: Radar },
-        { id: "navigation", label: "Navigation", Icon: Route },
+        { id: "onprem", label: "Maps", Icon: Radar },                 // X2 On-Prem: mapping, localization, waypoints
         { id: "teleop", label: "Teleop", Icon: Gamepad2 },
         { id: "reception", label: "Reception", Icon: ConciergeBell },
         { id: "assistant", label: "Assistant", Icon: MessageSquareText },
@@ -125,9 +123,6 @@ export function Sidebar({ page, open, mobileOpen, onHover, onNavigate }: {
       if (id === "d1" && d1.health && !d1.health.stale) return { text: "Live", cls: TONE.green };
       return null;
     }
-    if (id === "mapping" && state.main_state === "MAPPING") return { text: "Live", cls: TONE.red };
-    if (id === "mapping" && state.reloc && !state.reloc.ended) return { text: "Reloc", cls: TONE.blue };
-    if (id === "navigation" && state.job && !state.job.ended) return { text: state.job.kind === "tour" ? "Tour" : "Trip", cls: TONE.green };
     if (id === "reception" && state.trip && !state.trip.ended) return { text: "Guiding", cls: TONE.green };
     if (id === "sensors" && state.bridge.status === "live") return { text: "Live", cls: TONE.green };
     return null;

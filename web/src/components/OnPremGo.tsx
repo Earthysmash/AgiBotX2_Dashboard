@@ -71,8 +71,8 @@ export function OnPremGo() {
   return (
     <Card className="p-5 sm:p-6">
       <CardHeader
-        title="Go with On-Prem"
-        subtitle="AgiBot's map service isn't usable: our own map and way-finding instead"
+        title="Go to a waypoint"
+        subtitle="X2 On-Prem: our own map and way-finding - no AgiBot map service"
         right={job ? <Badge tone={(LABEL[job.state] ?? ["", "light"])[1]} dot>{(LABEL[job.state] ?? [job.state])[0]}</Badge> : undefined}
       />
       {!nav ? (

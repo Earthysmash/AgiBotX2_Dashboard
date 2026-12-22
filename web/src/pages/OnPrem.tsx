@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { getJSON, send } from "../api";
 import { Badge, Button, Card, Empty, PageHeader, Segmented } from "../components/ui";
 import { errorToast, useApp } from "../context";
+import { TeleopPanel } from "../components/TeleopPanel";
 
 /** GET /api/onprem (x2console/onprem.py) */
 type OnPremStatus = {
@@ -84,7 +85,7 @@ export function OnPrem() {
 
   return (
     <>
-      <PageHeader title="On-Prem" />
+      <PageHeader title="Maps" />
       <Card className="mb-4 p-4 sm:p-5">
         <div className="flex flex-wrap items-center gap-3">
           <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-50 text-brand-500 dark:bg-brand-500/15 dark:text-brand-400">
@@ -117,6 +118,8 @@ export function OnPrem() {
       </Card>
 
       {st?.running && src ? (
+        <div className="grid grid-cols-12 gap-4 md:gap-6">
+        <div className={sub === "mapping" || sub === "localization" ? "col-span-12 xl:col-span-8" : "col-span-12"}>
         <iframe
           ref={frame}
           src={src}
@@ -128,6 +131,13 @@ export function OnPrem() {
           className="w-full rounded-2xl border border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900"
           style={{ height: "calc(100vh - 250px)", minHeight: 560 }}
         />
+        </div>
+        {(sub === "mapping" || sub === "localization") && (
+          <div className="col-span-12 xl:col-span-4">
+            <TeleopPanel compact />
+          </div>
+        )}
+        </div>
       ) : (
         <Card className="p-5 sm:p-6">
           {st && !st.found ? (

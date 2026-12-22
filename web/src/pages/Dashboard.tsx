@@ -1,16 +1,12 @@
-import { ArrowRight, BatteryFull, BatteryLow, BatteryMedium, Footprints, LocateFixed, Map as MapIcon, Navigation } from "lucide-react";
-import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
+import { ArrowRight, BatteryFull, BatteryLow, BatteryMedium, Footprints, LocateFixed, Navigation } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
 import { useRooms } from "../actions";
 import { deg, getJSON } from "../api";
 import { AreaChart, RadialGauge } from "../components/charts";
-import { LEGEND, Legend, MapView } from "../components/MapView";
-import { withOnPrem } from "../components/OnPremButton";
-import { Badge, Card, CardHeader, Checklist, Empty, PageHeader, Segmented, type Tone } from "../components/ui";
+import { OnPremFrame } from "../components/OnPremFrame";
+import { Badge, Card, CardHeader, Checklist, PageHeader, type Tone } from "../components/ui";
 import { useApp } from "../context";
-import { useRelocAssist } from "./RelocAssist";
 import { cx, fmtSecs, NAV_READY_MODES, parseLog, pretty } from "../util";
-
-const SlamMap3D = lazy(() => import("../components/SlamMap3D"));   // three.js loads after the page
 
 function Metric({ icon, label, value, badge, tone }: { icon: ReactNode; label: string; value: ReactNode; badge: ReactNode; tone: Tone }) {
   return (
@@ -37,10 +33,8 @@ function Metric({ icon, label, value, badge, tone }: { icon: ReactNode; label: s
 
 export function Dashboard() {
   const { state } = useApp();
-  const [view, setView] = useState<"working" | "live">("working");
   const [log, setLog] = useState<string[]>([]);
   const rooms = useRooms(state?.working.id ?? state?.last_working);
-  const lidar = useRelocAssist(!!(state?.job && !state.job.ended));       // live LiDAR around the robot during a trip
 
   useEffect(() => {
     const load = () => getJSON<{ lines: string[] }>("/api/log").then((d) => setLog(d.lines)).catch(() => {});
@@ -48,11 +42,6 @@ export function Dashboard() {
     const t = setInterval(load, 4000);
     return () => clearInterval(t);
   }, []);
-
-  const hasLive = !!state?.realtime;
-  useEffect(() => {
-    if (hasLive) setView("live");
-  }, [hasLive]);
 
   if (!state) return <PageHeader title="Dashboard" />;
 
@@ -65,7 +54,6 @@ export function Dashboard() {
   const trip = state.trip && !state.trip.ended ? state.trip : null;
   const passed = state.readiness.filter((r) => r.ok).length;
   const pct = state.readiness.length ? (100 * passed) / state.readiness.length : 0;
-  const source = view === "live" && hasLive ? "live" : state.working.id ?? state.last_working;
 
   return (
     <>
@@ -129,7 +117,7 @@ export function Dashboard() {
                   ? "All checks pass. Pick a room in Reception to guide a visitor."
                   : `${state.readiness.length - passed} check${state.readiness.length - passed === 1 ? "" : "s"} still failing - see below.`}
               </p>
-              <Checklist items={withOnPrem(state.readiness)} />
+              <Checklist items={state.readiness} />
             </div>
             <div className="flex items-center justify-center gap-5 px-6 py-4 sm:gap-8 sm:py-5">
               {[
@@ -148,14 +136,8 @@ export function Dashboard() {
 
         <div className="col-span-12 xl:col-span-6">
           <Card className="px-5 pb-5 pt-5 sm:px-6 sm:pt-6">
-            <CardHeader
-              title="1 · 3D map"
-              subtitle="The robot SLAM's own 3D map and the LiDAR now"
-              right={<Badge tone={state.loc_running ? "success" : "light"} dot>{state.loc_running ? "SLAM localizing" : "SLAM not localizing"}</Badge>}
-            />
-            <Suspense fallback={<div className="map-canvas animate-pulse rounded-xl" style={{ height: "56vh" }} />}>
-              <SlamMap3D height="56vh" />
-            </Suspense>
+            <CardHeader title="1 · 3D map" subtitle="X2 On-Prem's 3D point map and the LiDAR now" />
+            <OnPremFrame view="3d" height="56vh" />
           </Card>
         </div>
 
@@ -163,33 +145,9 @@ export function Dashboard() {
           <Card className="px-5 pb-5 pt-5 sm:px-6 sm:pt-6">
             <CardHeader
               title="2 · 2D map"
-              subtitle={source === "live" ? "Live map from the robot (mapping in progress)" : state.working.id ? `${state.working.name} · working map` : "No working map yet"}
-              right={
-                <div className="w-[220px]">
-                  <Segmented
-                    value={source === "live" ? "live" : "working"}
-                    onChange={setView}
-                    options={[
-                      { value: "working", label: "Working map", disabled: !state.working.id },
-                      { value: "live", label: "Live", disabled: !hasLive },
-                    ]}
-                  />
-                </div>
-              }
+              subtitle={state.working.id ? `${state.working.name} · the robot, its way and the waypoints` : "No map open - Maps page, Localization"}
             />
-            <MapView
-              source={source}
-              rooms={source === "live" ? [] : rooms}
-              target={trip?.room}
-              scan={source !== "live" && lidar.overlay && !lidar.manual ? lidar.overlay : null}
-              maxH="56vh"
-              empty={
-                <Empty icon={<MapIcon className="h-6 w-6" />} title="No map to show">
-                  Build one in Mapping, then set it as the working map.
-                </Empty>
-              }
-            />
-            <Legend items={source === "live" ? [LEGEND.robot, LEGEND.path, LEGEND.points, LEGEND.origin] : [LEGEND.robot, LEGEND.estimate, LEGEND.room, LEGEND.route, LEGEND.target]} />
+            <OnPremFrame view="map" height="56vh" />
           </Card>
         </div>
 

@@ -52,7 +52,7 @@ def request(method, path, body=None, headers=None):
 
 # ------------------------------------------------------------------ set up
 tmp = Path(tempfile.mkdtemp())
-cfg = dict(config.DEFAULTS, api_host="127.0.0.1", map_port=9, pnc_port=9, loc_state="127.0.0.1:9",
+cfg = dict(config.DEFAULTS, slam="agibot", api_host="127.0.0.1", map_port=9, pnc_port=9, loc_state="127.0.0.1:9",
            mqtt="127.0.0.1:9", bridge_url="", read_only=False)
 config.DATA_DIR = tmp
 config.CONFIG_PATH = tmp / "config.json"

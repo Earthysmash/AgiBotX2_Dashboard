@@ -205,6 +205,11 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
         if background:
             if start_live:
                 start_live()
+            if robot.onprem_mode() and robot.onprem_svc is not None:    # maps and trips need it: start it at once
+                try:
+                    await asyncio.to_thread(robot.onprem_svc.start)
+                except Exception as exc:  # noqa: BLE001 - the On-Prem page says why
+                    log.add("FAILED", f"X2 On-Prem didn't start: {exc}")
             tasks.append(asyncio.create_task(robot.poll_forever()))
             tasks.append(asyncio.create_task(run_bridge(robot.bridge, lambda: cfg["bridge_url"])))
             tasks.append(asyncio.create_task(probe_links(link_up, wifi=pc_net)))
@@ -821,8 +826,13 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
 
     # --------------------------------------------------------------- commands
     def active_trip():
+        if robot.onprem_mode():                             # a trip On-Prem is walking (Reception / voice Go)
+            return robot.onprem_job()
         t = robot.trip
         return t if t and not t.get("ended") else None
+
+    AGIBOT_ONLY = {"start-mapping", "discard-mapping", "save-mapping", "set-working", "relocalize", "relocalize-pose",
+                   "relocalize-at", "stop-reloc", "navigate", "tour", "nav-pause", "nav-resume"}
 
     MAP_COMMANDS = {"start-mapping", "discard-mapping", "save-mapping", "set-working", "relocalize", "relocalize-pose",
                     "relocalize-at"}
@@ -834,6 +844,19 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
             raise ApiError(403, "Command needs operator confirmation")
         if cfg.get("robot", "x2") != "x2" and action != "nav-cancel":     # its state isn't followed then (robot.py)
             raise ApiError(409, "The D1 EDU is selected - switch to the X2 Ultra first")
+        if robot.onprem_mode():
+            if action == "nav-cancel":                      # STOP: the trip On-Prem walks, and the walking itself
+                tp = getattr(app.state, "teleop", None)
+                if tp is not None and tp.state == "on":
+                    tp.stop()
+                try:
+                    await asyncio.to_thread(robot.onprem_svc.call, "POST", "/api/nav/stop", {})
+                except RuntimeError as exc:
+                    raise ApiError(409, str(exc)) from exc
+                return ok("Stopped")
+            if action in AGIBOT_ONLY:
+                raise ApiError(410, "This console uses X2 On-Prem for maps, localization and trips - use the On-Prem page "
+                                    "(Mapping, Localization) and Go on Reception")
         if action in MAP_COMMANDS and (nav.busy() or active_trip()):
             raise ApiError(409, "A trip is running - stop it before changing maps or relocalizing")
 
@@ -993,7 +1016,8 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
 
     # ------------------------------------------------- X2 On-Prem inside the console (its page): /api/onprem...
     from . import onprem as onprem_module
-    onprem_module.add_routes(app, cfg, log, ApiError, ok)
+    robot.onprem_svc = onprem_module.add_routes(app, cfg, log, ApiError, ok)
+    robot.rooms = onprem_module.OnPremRooms(robot.rooms, robot)       # On-Prem's waypoints on its maps
 
     # ------------------------------------------------- LiDAR vs the map
     @app.get("/api/reloc/scan")
@@ -1341,6 +1365,10 @@ def create_app(cfg, api, robot, log, start_live=None, background=True, navigator
         if why:                                              # checked again at the last moment: the yes took seconds
             raise RuntimeError(why)
         room = find_room(name)
+        if robot.onprem_mode():                              # our own way-finding (Teleop switched on for it)
+            await app.state.onprem_go(room["name"])
+            log.add("COMMAND", f"Voice command: walking to {room['name']} with On-Prem (the visitor said yes)")
+            return
         job = nav.start("trip", room["name"], [dict(room, dwell=0)])
         job["by_voice"] = True                               # its go line was said already (trip speech)
         log.add("COMMAND", f"Voice command: guiding to {room['name']} (the visitor said yes)")

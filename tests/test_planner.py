@@ -111,7 +111,7 @@ navigator.POLL_S = 0.01
 
 def make():
     tmp = Path(tempfile.mkdtemp())
-    cfg = {"planner": "console", "plan_inflate_m": 0.45, "plan_via_max_m": 6.0, "read_only": False}
+    cfg = {"slam": "agibot", "planner": "console", "plan_inflate_m": 0.45, "plan_via_max_m": 6.0, "read_only": False}
     api = FakeAPI()
     robot = Robot(cfg, api, LiveState(), BridgeState(), rooms.Rooms(tmp / "rooms.json"),
                   store=MapStore(tmp / "maps"))          # map copies go to the temp folder, not data\maps
@@ -365,7 +365,7 @@ class DoorAPI(FakeAPI):
 
 def make_door(planner_mode="robot", inflate=0.45):
     tmp = Path(tempfile.mkdtemp())
-    cfg = {"planner": planner_mode, "plan_inflate_m": inflate, "plan_via_max_m": 2.0, "read_only": False}
+    cfg = {"slam": "agibot", "planner": planner_mode, "plan_inflate_m": inflate, "plan_via_max_m": 2.0, "read_only": False}
     api = DoorAPI()
     robot = Robot(cfg, api, LiveState(), BridgeState(), rooms.Rooms(tmp / "rooms.json"), store=MapStore(tmp / "maps"))
     robot.working = "1"

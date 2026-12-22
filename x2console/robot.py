@@ -3,6 +3,10 @@
 The poller only reads (navigation state, working map, map list, localization). Commands come from elsewhere: from
 the UI after the operator confirms a dialog, a trip by voice only after the robot asked "which room - is that right?"
 and heard a yes, and STOP at once. Also tracks the active guided trip and relocalization.
+
+slam = "onprem" (the default): the map, the robot's place on it, the waypoints and the trips come from X2 On-Prem
+(our own mapping, localization and way-finding, onprem.py) - AgiBot's map service, SLAM and navigation are never
+asked. slam = "agibot": the robot's own licensed map service and navigation, as before.
 """
 import asyncio
 import time
@@ -45,6 +49,20 @@ class Robot:
         self._match_ok = 0            # consecutive good matches while relocalizing
         self.bad_fits = 0             # consecutive LiDAR fits below SCAN_FIT_BAD
         self._nav_err = self._map_err = ""  # last error of the navigation and the map service ("" = fine)
+        self.onprem_svc = None        # onprem.OnPrem (server.py sets it)
+        self.onprem = None            # X2 On-Prem's newest state (slam = "onprem"), or None when it doesn't answer
+
+    # ------------------------------------------------------------ X2 On-Prem
+    def onprem_mode(self):
+        return self.cfg.get("slam", "onprem") == "onprem"
+
+    def onprem_loc(self):
+        """On-Prem's localization ({map, status, pose ...}) or {} when no map is open there."""
+        return (self.onprem or {}).get("localizing") or {}
+
+    def onprem_job(self):
+        j = (self.onprem or {}).get("nav")
+        return j if j and j.get("ended") is None else None
 
     # ------------------------------------------------------------ derived
     def task(self):
@@ -83,6 +101,15 @@ class Robot:
         after a relocalization the console saw succeed, or with the LiDAR fitting the map. Its navigation needs only the
         SLAM: robot logs 2026-12-09 20:19:27 - PncService started a PlanningNaviToPose2D task at the SLAM pose
         (0.30, -0.16) while loc_map_id was 0. A LiDAR scan that clearly misses the walls overrides the SLAM."""
+        if self.onprem_mode():
+            loc = self.onprem_loc()
+            out = {"id": None, "name": loc.get("map") or "", "how": "onprem", "flag": None, "fit": loc.get("score"),
+                   "text": "Robot not found on the map - On-Prem page (Localization: Find automatically)"}
+            if not self.onprem:
+                out["text"] = "X2 On-Prem isn't running - open the On-Prem page"
+            elif loc.get("status") == "tracking" and self.working:
+                out |= {"id": self.working, "text": f"Robot found on {loc.get('map')} (On-Prem)"}
+            return out
         flag_id, flag_name = self.localized_map()
         if flag_id and self.maps and flag_id not in {m["id"] for m in self.maps}:
             flag_id, flag_name = None, ""            # a map the robot doesn't have (2026-12-14: 545595168880 after boot)
@@ -115,6 +142,18 @@ class Robot:
         """Checklist before guiding a visitor. Each item: (ok, text)."""
         snap = self.live.snapshot()
         loc = self.localization()
+        if self.onprem_mode():
+            job, b = self.onprem_job(), self.bridge
+            return [
+                (bool(self.onprem), "X2 On-Prem running (maps, localization, way-finding)" if self.onprem
+                 else "X2 On-Prem isn't running - open the On-Prem page"),
+                (snap["status"] == "online", "Live robot state online" if snap["status"] == "online" else "Live robot state offline (MQTT)"),
+                (b.status == "live", "Robot bridge live (LiDAR, walking)" if b.status == "live" else "Robot bridge not live - start it (Sensors page)"),
+                (bool(self.working), f"Map: {self.map_name(self.working)}" if self.working else "No map open - On-Prem page, Localization"),
+                (bool(self.working) and loc["id"] == self.working, loc["text"]),
+                (snap["mode"] in NAV_READY_MODES, f"Motion mode {snap['mode'] or 'unknown'}" + ("" if snap["mode"] in NAV_READY_MODES else " - needs STAND_DEFAULT or LOCOMOTION_DEFAULT")),
+                (job is None, "No trip running" if job is None else f"Trip to {job.get('target')} ({job.get('state')})"),
+            ]
         return [
             (bool(self.api_ok), "Robot API reachable" if self.api_ok else self._api_problem()),
             (snap["status"] == "online", "Live robot state online" if snap["status"] == "online" else "Live robot state offline (MQTT)"),
@@ -163,6 +202,12 @@ class Robot:
 
     def pose_estimate(self):
         """Start point for the console planner: the robot's own report if any, else the believed pose."""
+        if self.onprem_mode():
+            loc = self.onprem_loc()
+            p = loc.get("pose")
+            if p and self.working:
+                return {"x": p[0], "y": p[1], "yaw": p[2], "source": "On-Prem", "at": time.time(), "map_id": self.working}
+            return None
         live = self.live_pose()
         if live:
             return live
@@ -212,6 +257,9 @@ class Robot:
         so a round that skips the map does not hide a map service that is down (no on/off flapping)."""
         if tick % 15 == 0:
             self._record_history()
+        if self.onprem_mode():
+            await self.poll_onprem()
+            return
         task_id = self.trip["task_id"] if self.trip and not self.trip.get("ended") else "0"
         # idle: every 5th round only - each ActionGetState(0) is an error line in the X2's navigation log
         if task_id != "0" or tick % 5 == 0 or self.nav_state == "UNKNOWN":
@@ -242,11 +290,31 @@ class Robot:
         err = self._map_err or self._nav_err
         self.api_ok, self.api_error = not err, err
 
+    async def poll_onprem(self):
+        """slam = "onprem": X2 On-Prem's state stands for the map service and the navigation (nothing asks AgiBot's)."""
+        svc = self.onprem_svc
+        st = await asyncio.to_thread(svc.probe, 1.5) if svc else None
+        self.onprem = st
+        loc = (st or {}).get("localizing") or {}
+        name = loc.get("map")
+        self.working = f"onprem:{name}" if name else None
+        self.maps = [{"id": f"onprem:{m['name']}", "name": m["name"]} for m in (st or {}).get("maps") or []]
+        self.loc_running = loc.get("status") == "tracking"
+        self.loc_running_at = time.time()
+        job = self.onprem_job()
+        self.nav_task, self.nav_state = ("onprem", "RUNNING") if job else ("0", "IDLE")
+        self.api_ok, self.api_error = (True, "") if st else (False, "X2 On-Prem isn't running - open the On-Prem page")
+
     async def poll_forever(self):
         tick = 0
         while True:
             if self.cfg.get("robot", "x2") != "x2":         # the D1 is selected: leave the X2 alone
                 await asyncio.sleep(2)
+                continue
+            if self.onprem_mode():
+                await self.poll_once(tick)
+                tick += 1
+                await asyncio.sleep(1)
                 continue
             await self.poll_once(tick)
             if tick % 2 == 0:

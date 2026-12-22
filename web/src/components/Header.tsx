@@ -33,9 +33,6 @@ const LINK_TABS: { id: "lan" | "wifi"; label: string; name: string }[] = [
   { id: "wifi", label: "AP", name: "robot Wi-Fi hotspot (192.168.88.x)" },
 ];
 
-/** The console uses the robot's hotspot but this PC's Wi-Fi is not on it: nothing on the robot can answer. */
-const offRobotAp = (s: { link?: string; pc_wifi?: { on_robot_ap: boolean } | null }) => s.link === "wifi" && !!s.pc_wifi && !s.pc_wifi.on_robot_ap;
-
 /** The console's trip / tour job states in which it may still send the robot somewhere (navigator.busy()). */
 const JOB_BUSY = ["planning", "running", "paused", "dwell"];
 const STALE = "The console server is not answering - these are the last values it sent";
@@ -181,9 +178,9 @@ export function Header({ onToggle }: { onToggle: () => void }) {
             <div className={cx("hidden min-w-0 items-center gap-2 lg:flex", offline && "opacity-50 grayscale")} title={offline ? STALE : undefined}>
               <LinkSwitch />
               <Pill
-                tone={state.api.ok ? "success" : state.api.ok === false ? (state.api.short && !offRobotAp(state) ? "warning" : "error") : "light"}
-                label="API"
-                value={state.api.ok ? "Online" : state.api.ok === false ? (offRobotAp(state) ? "Offline" : state.api.short ? "Map service off" : "Offline") : "…"}
+                tone={state.api.ok ? "success" : state.api.ok === false ? "error" : "light"}
+                label="On-Prem"
+                value={state.api.ok ? "Running" : state.api.ok === false ? "Off" : "…"}
               />
               <Pill tone={state.live.status === "online" ? "success" : "error"} label="Live" value={state.live.status === "online" ? "Online" : "Offline"} />
               <Pill
