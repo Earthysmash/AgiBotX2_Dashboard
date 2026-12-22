@@ -25,7 +25,11 @@ class SessionWriter:
         self.meta = {"format": "x2-onprem-session/1", "started": time.strftime("%Y-%m-%d %H:%M:%S"), "sweeps": 0}
         self.meta.update(info or {})
         self.sweeps, self._buf, self._part = 0, [], 0
+        self._imu = []                  # (t, gyro xyz, accel xyz) of the LiDAR's IMU since the last part
         self._write_meta()
+
+    def add_imu(self, t, gyro, accel):
+        self._imu.append((t, *gyro, *accel))
 
     def add(self, scan):
         if scan.cloud is None:
@@ -41,10 +45,11 @@ class SessionWriter:
         buf, self._buf = self._buf, []
         counts = np.array([len(s.cloud) for s in buf], np.int32)
         cloud = np.concatenate([s.cloud for s in buf]) if counts.sum() else np.zeros((0, 3), np.int16)
+        imu, self._imu = np.array(self._imu, dtype=np.float64).reshape(-1, 7), []
         np.savez_compressed(self.folder / f"part-{self._part:04d}.npz",
                             t=np.array([s.t for s in buf]), odom=np.array([s.odom for s in buf]),
                             sensor=np.array([s.sensor for s in buf]), sensor_h=np.array([s.sensor_h for s in buf]),
-                            counts=counts, cloud=cloud)
+                            counts=counts, cloud=cloud, imu=imu)
         self._part += 1
         self._write_meta()
 
@@ -80,3 +85,13 @@ def session_info(folder):
         return None
     meta["name"] = Path(folder).name
     return meta
+
+
+def read_imu(folder):
+    """The recorded LiDAR IMU samples: (N, 7) = t, gyro x y z (rad/s), accel x y z (m/s2); empty if none."""
+    parts = []
+    for part in sorted(Path(folder).glob("part-*.npz")):
+        with np.load(part) as z:
+            if "imu" in z.files:
+                parts.append(z["imu"])
+    return np.concatenate(parts) if parts else np.zeros((0, 7))

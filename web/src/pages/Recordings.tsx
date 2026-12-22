@@ -48,7 +48,7 @@ export function Recordings() {
                           {jobs.map((j) => (
                             <div key={j.map} className="mt-2 max-w-sm">
                               <p className="text-theme-xs text-gray-500 dark:text-gray-400">
-                                Map "{j.map}": {j.state === "running" ? `${j.done}/${j.total}` : j.state}{j.error ? ` - ${j.error}` : ""}
+                                {j.kind === "clean" ? "Cleaning" : "Building"} "{j.map}": {j.state === "running" ? (j.step === "mapping" ? `mapping ${j.done}/${j.total}` : j.step === "voting" ? "voting over the run" : "building the 3D map") : j.state}{j.error ? ` - ${j.error}` : ""}
                               </p>
                               {j.state === "running" && (
                                 <div className="mt-1 h-1.5 rounded-full bg-gray-100 dark:bg-gray-800">

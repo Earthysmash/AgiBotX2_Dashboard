@@ -36,6 +36,32 @@ class Match:
     pose: tuple            # (x, y, yaw) on the map
     score: float           # mean field value of the points there, 0..1
     inliers: float         # share of the points within ~0.12 m of a wall
+    cov: np.ndarray | None = None   # 3x3: how sure the pose is, per direction (a corridor: unsure along it)
+
+
+COV_SCALE = 4.0                                    # Gauss-Newton covariances are optimistic: widen them
+COV_FLOOR = (0.02, 0.02, math.radians(0.5))        # never surer than 2 cm / 0.5 deg
+COV_CAP = (1.0, 1.0, math.radians(20))             # nothing to hold on to: at most this unsure
+
+
+def covariance(field, pts, pose):
+    """How sure a matched pose is: the inverse of the fit's curvature (Gauss-Newton) times the leftover misfit."""
+    px, py = pts[:, 0], pts[:, 1]
+    c, s = math.cos(pose[2]), math.sin(pose[2])
+    m, gx, gy = _bilinear(field, pose[0] + c * px - s * py, pose[1] + s * px + c * py)
+    J = np.column_stack((gx, gy, gx * (-s * px - c * py) + gy * (c * px - s * py)))
+    r = 1.0 - m
+    s2 = float((r * r).sum()) / max(1, len(pts) - 3)
+    floor = np.array(COV_FLOOR) ** 2
+    cap = np.array(COV_CAP) ** 2
+    try:
+        cov = COV_SCALE * s2 * np.linalg.inv(J.T @ J + np.diag(1.0 / cap))
+    except np.linalg.LinAlgError:
+        return np.diag(cap)
+    w, V = np.linalg.eigh((cov + cov.T) / 2)      # keep it a proper covariance within the floor and the cap
+    cov = V @ np.diag(np.clip(w, floor.min(), cap.max())) @ V.T
+    cov[np.diag_indices(3)] = np.clip(np.diag(cov), floor, cap)
+    return cov
 
 
 def sample(points, n):
@@ -158,19 +184,26 @@ def _gauss_newton(field, pts, pose, iters=10, prior=None, center=None):
     return (float(x), float(y), float(th))
 
 
-def split_changes(field, points, pose, far=0.05):
-    """Points that land, at this pose, on cells the map knows to be free and away from any wall (field < far): people
-    and things moved in since mapping. -> (the other points, how many were dropped). Needs field.free."""
+def changed_mask(field, points, pose, far=0.05):
+    """True for the points that land, at this pose, on cells the map knows to be free and away from any wall
+    (field < far): people, and things moved in since that floor was seen empty. Needs field.free."""
     points = np.asarray(points, dtype=float)
+    new = np.zeros(len(points), bool)
     if field.free is None or not len(points):
-        return points, 0
+        return new
     c, s = math.cos(pose[2]), math.sin(pose[2])
     u = np.floor((pose[0] + c * points[:, 0] - s * points[:, 1] - field.ox) / field.res).astype(np.int64)
     v = np.floor((pose[1] + s * points[:, 0] + c * points[:, 1] - field.oy) / field.res).astype(np.int64)
     h, w = field.data.shape
     ok = (u >= 0) & (u < w) & (v >= 0) & (v < h)
-    new = np.zeros(len(points), bool)
     new[ok] = field.free[v[ok], u[ok]] & (field.data[v[ok], u[ok]] < far)
+    return new
+
+
+def split_changes(field, points, pose, far=0.05):
+    """-> (the points that are not changes, how many were). See changed_mask."""
+    points = np.asarray(points, dtype=float)
+    new = changed_mask(field, points, pose, far)
     return points[~new], int(new.sum())
 
 
@@ -200,7 +233,7 @@ def match(field, points, guess, lin=0.3, ang=math.radians(8), max_points=400, pr
     if _objective(field, pts, polished, prior, center) >= _objective(field, pts, best, prior, center):
         best = polished                                   # judged on the smooth field: sub-cell moves count
     score, inl = evaluate(field, pts, best)
-    return Match((best[0], best[1], wrap(best[2])), score, inl)
+    return Match((best[0], best[1], wrap(best[2])), score, inl, covariance(field, pts, best))
 
 
 def global_search(field, points, step=0.25, ang_step=math.radians(5), keep=10, max_points=120):

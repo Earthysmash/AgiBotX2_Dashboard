@@ -1,5 +1,5 @@
-"""Try the page without a robot: the tests' simulated hall, walked round and round at 3.5 sweeps/s with drifting
-odometry, fed straight into the engine (no robot link at all).
+"""Try the page without a robot: the tests' simulated hall - 2.3 m walls and three people walking and stopping - walked
+round and round at 3.5 sweeps/s with drifting odometry, fed straight into the engine (no robot link at all).
 
     python tests/demo_server.py            then open http://127.0.0.1:8786/
 
@@ -39,7 +39,7 @@ def main():
     def feed():
         for i, (tp, op) in enumerate(zip(walk, odom)):
             t0 = time.time()
-            scan = sim.scans([tp], [op], seed=i, with_cloud=True)[0]
+            scan = sim.scans([tp], [op], seed=i, with_cloud=True, people=lambda _, i=i: sim.walkers(i))[0]   # 3 walkers
             scan.t = t0
             for _ in range(46):                    # what ~160 leg odometry messages a second would show
                 eng.bridge.stats[rm.LEG_ODOM].add(t0, 200)

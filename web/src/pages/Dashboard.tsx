@@ -1,9 +1,12 @@
 import { Footprints, Map as MapIcon, Radar, Wifi } from "lucide-react";
-import type { ReactNode } from "react";
+import { lazy, Suspense, type ReactNode } from "react";
 import { MapCanvas } from "../components/MapCanvas";
 import { Alert, Badge, Card, CardHeader, Checklist, PageHeader, type Tone } from "../components/ui";
 import { useApp } from "../context";
 import { cx, fmt } from "../util";
+
+// three.js is big: the 3D panel loads on its own, after the page
+const Map3D = lazy(() => import("../components/Map3D").then((m) => ({ default: m.Map3D })));
 
 export function Metric({ icon, label, value, badge, tone }: { icon: ReactNode; label: string; value: ReactNode; badge: ReactNode; tone: Tone }) {
   return (
@@ -69,15 +72,45 @@ export function Dashboard() {
       </div>
 
       <div className="mt-6 grid grid-cols-12 gap-4 md:gap-6">
-        <Card className="col-span-12 p-5 sm:p-6 xl:col-span-8">
+        <Card className="col-span-12 p-5 sm:p-6 xl:col-span-6">
           <CardHeader
-            title="Live view"
-            subtitle={state.mode === "idle" ? "The newest LiDAR sweep around the robot (nothing running)" : state.mode === "mapping" ? `Building "${state.name}"` : `Following the robot on "${loc?.map}"`}
+            title="1 · 3D point map"
+            subtitle={state.mode === "idle" ? "The newest LiDAR sweep in 3D (nothing running)" : state.mode === "mapping" ? `Every sweep of "${state.name}", placed by the filter` : `"${loc?.map}" in 3D`}
             right={<Badge tone={state.sweep_age !== null && state.sweep_age < 3 ? "success" : "light"} dot>{state.sweep_age !== null && state.sweep_age < 3 ? "Sweeps arriving" : "No sweeps"}</Badge>}
           />
-          <MapCanvas height="56vh" />
+          <Suspense fallback={<div className="map-canvas animate-pulse rounded-xl" style={{ height: "52vh" }} />}>
+            <Map3D height="52vh" />
+          </Suspense>
         </Card>
-        <div className="col-span-12 space-y-4 md:space-y-6 xl:col-span-4">
+        <Card className="col-span-12 p-5 sm:p-6 xl:col-span-6">
+          <CardHeader
+            title="2 · Clean 2D map"
+            subtitle={state.mode === "idle" ? "The newest sweep, flattened, around the robot" : "0.25-1.8 m above the floor, nearest point per direction, people left out"}
+            right={state.mode === "localizing" && loc ? <Badge tone={loc.status === "tracking" ? "success" : loc.status === "lost" ? "error" : "warning"} dot>{loc.status}</Badge>
+              : state.mode === "mapping" ? <Badge tone="error" dot>Mapping</Badge> : undefined}
+          />
+          <MapCanvas height="52vh" />
+        </Card>
+        <Card className="col-span-12 p-5 sm:p-6">
+          <CardHeader title="How the map is made" subtitle="The robot's own SLAM works 3D first, 2D last - so does this" />
+          <ol className="grid grid-cols-1 gap-4 text-theme-sm md:grid-cols-4">
+            {[
+              ["LiDAR + legs", "Each sweep (~25,700 points in 3D) is paired with the leg odometry of its moment."],
+              ["Filter (EKF)", "The odometry predicts the pose, the match on the map corrects it; a match that cannot be right is refused."],
+              ["Keep people out", "Points on floor already seen empty are people: left out of the map, shown in amber."],
+              ["Clean on save", "The whole run is voted: cells mostly seen empty, or empty at the end, are floor. Then the 3D map is cut to 2D."],
+            ].map(([t, d], i) => (
+              <li key={t} className="flex gap-3">
+                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-brand-50 text-theme-sm font-semibold text-brand-500 dark:bg-brand-500/15 dark:text-brand-400">{i + 1}</span>
+                <span>
+                  <span className="block font-semibold text-gray-800 dark:text-white/90">{t}</span>
+                  <span className="text-gray-500 dark:text-gray-400">{d}</span>
+                </span>
+              </li>
+            ))}
+          </ol>
+        </Card>
+        <div className="col-span-12 grid grid-cols-1 gap-4 md:gap-6 xl:grid-cols-3">
           <Card className="p-5 sm:p-6">
             <CardHeader title="Sensor checks" subtitle="What mapping needs from the robot" />
             <Checklist
@@ -114,7 +147,7 @@ export function Dashboard() {
             />
           </Card>
           <Alert variant="info" title="Read-only by design">
-            It subscribes to the LiDAR, the leg odometry and the LiDAR mounting - nothing is ever sent to the robot. Drive the robot with its own remote while mapping.
+            It subscribes to the LiDAR, its IMU, the leg odometry and the LiDAR mounting - nothing is ever sent to the robot. Drive the robot with its own remote while mapping.
           </Alert>
         </div>
       </div>

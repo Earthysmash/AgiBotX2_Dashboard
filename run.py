@@ -25,6 +25,8 @@ def main():
     ap.add_argument("--full-rate", action="store_true", help="read the full 10 Hz LiDAR topic instead of ~3.5 Hz")
     ap.add_argument("--data", default=str(HERE / "data"), help="where maps and recordings are kept")
     ap.add_argument("--no-browser", action="store_true")
+    ap.add_argument("--console", default="http://127.0.0.1:8780",
+                    help="the AgiBot Console: Go to a waypoint drives through its Teleop")
     a = ap.parse_args()
 
     import uvicorn
@@ -35,7 +37,7 @@ def main():
     print(f"X2 On-Prem {__version__} (read-only) - page {url} - robot bridge {a.bridge}")
     if not a.no_browser:
         threading.Timer(1.5, lambda: webbrowser.open(url)).start()
-    uvicorn.run(create_app(engine), host=a.host, port=a.port, log_level="warning")
+    uvicorn.run(create_app(engine, console_url=a.console), host=a.host, port=a.port, log_level="warning")
 
 
 if __name__ == "__main__":

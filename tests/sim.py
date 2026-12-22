@@ -21,8 +21,10 @@ SEGS = np.array([[a[0], a[1], b[0], b[1]] for a, b in WALLS], dtype=float)
 ROUTE = [(2, 1.5), (8, 1.5), (8, 4.2), (16.5, 4.2), (16.5, 6.0), (10, 6.0), (10, 10.5), (2, 10.5), (2, 1.5), (4, 1.5)]
 
 
-def raycast(pose, segs=SEGS, fov=math.radians(220), step=math.radians(0.5), max_range=20.0, noise=0.01, rng=None):
-    """2D points (robot frame: x forward, y left) a LiDAR at pose would see; noise = range noise (m)."""
+def raycast(pose, segs=SEGS, fov=math.radians(220), step=math.radians(0.5), max_range=20.0, noise=0.01, rng=None,
+            people=(), with_people=False):
+    """2D points (robot frame: x forward, y left) a LiDAR at pose would see; noise = range noise (m). people: circles
+    (cx, cy, r) standing in the way. with_people=True also returns a bool per point: it hit a person."""
     angles = np.arange(-fov / 2, fov / 2 + 1e-9, step)
     th = pose[2] + angles
     d = np.column_stack((np.cos(th), np.sin(th)))
@@ -34,10 +36,41 @@ def raycast(pose, segs=SEGS, fov=math.radians(220), step=math.radians(0.5), max_
         u = (qp[..., 0] * d[:, None, 1] - qp[..., 1] * d[:, None, 0]) / denom
     ok = (np.abs(denom) > 1e-12) & (t > 0.05) & (u >= 0) & (u <= 1)
     t = np.where(ok, t, np.inf).min(axis=1)
+    person = np.zeros(len(t), bool)
+    for cx, cy, r in people:                              # ray - circle: |p + t d - c|^2 = r^2
+        oc = np.array(pose[:2]) - np.array([cx, cy])
+        b = d @ oc
+        disc = b * b - (oc @ oc - r * r)
+        tc = np.where(disc >= 0, -b - np.sqrt(np.maximum(disc, 0)), np.inf)
+        tc = np.where(tc > 0.05, tc, np.inf)
+        closer = tc < t
+        t, person = np.where(closer, tc, t), person | closer
     hit = t < max_range
     r = t[hit] + (rng.normal(0, noise, int(hit.sum())) if rng is not None and noise else 0.0)
     a = angles[hit]
-    return np.column_stack((r * np.cos(a), r * np.sin(a))).astype(np.float32)
+    pts = np.column_stack((r * np.cos(a), r * np.sin(a))).astype(np.float32)
+    return (pts, person[hit]) if with_people else pts
+
+
+def walkers(i, dt=0.3, wait=6.0):
+    """Three people crossing the hall back and forth at walking pace, standing still for `wait` seconds at each end
+    (people who stop and talk are what paints a map) - where they are at sweep i: [(x, y, r)]."""
+    out = []
+    t = i * dt
+    for (ax, ay), (bx, by), speed in (((4.0, 6.5), (4.0, 10.8), 0.9), ((12.0, 3.6), (17.2, 3.6), 1.1),
+                                       ((7.0, 5.2), (10.4, 5.2), 0.7)):
+        go = math.hypot(bx - ax, by - ay) / speed
+        u = t % (2 * go + 2 * wait)
+        if u < go:
+            f = u / go
+        elif u < go + wait:
+            f = 1.0
+        elif u < 2 * go + wait:
+            f = 1.0 - (u - go - wait) / go
+        else:
+            f = 0.0
+        out.append((ax + (bx - ax) * f, ay + (by - ay) * f, 0.25))
+    return out
 
 
 def walk(route=ROUTE, step=0.2, turn=math.radians(7.5)):
@@ -71,17 +104,22 @@ def odometry(true_poses, scale=1.04, turn_scale=1.03, yaw_per_m=math.radians(1.2
     return out
 
 
-def scans(true_poses, odom_poses, seed=2, with_cloud=False, dt=0.3):
-    """Scans for a walk: LiDAR points from the true poses, odometry from odom_poses (sensor at the robot's origin)."""
+def scans(true_poses, odom_poses, seed=2, with_cloud=False, dt=0.3, people=None):
+    """Scans for a walk: LiDAR points from the true poses, odometry from odom_poses (sensor at the robot's origin).
+    people(i) -> circles standing in the way at sweep i. with_cloud: the 3D points a chest LiDAR would record - walls
+    from 0.1 to 2.3 m, people up to 1.7 m, and floor points (left out later)."""
     rng = np.random.default_rng(seed)
     out = []
     for i, (tp, op) in enumerate(zip(true_poses, odom_poses)):
-        pts = raycast(tp, rng=rng)
+        pts, is_person = raycast(tp, rng=rng, people=people(i) if people else (), with_people=True)
         cloud = None
-        if with_cloud:                                   # a wall slice at 1 m plus some floor points (dropped later)
-            z = np.full((len(pts), 1), 1.0, np.float32)
+        if with_cloud:
+            layers = []
+            for z in np.arange(0.1, 2.31, 0.2):
+                keep = ~is_person | (z <= 1.7)
+                layers.append(np.hstack((pts[keep], np.full((int(keep.sum()), 1), z, np.float32))))
             floor = np.column_stack((pts[::5] * 0.5, np.full((len(pts[::5]), 1), 0.02, np.float32)))
-            cloud = np.round(np.vstack((np.hstack((pts, z)), floor)) * 100).astype(np.int16)
+            cloud = np.round(np.vstack(layers + [floor]) * 100).astype(np.int16)
         out.append(Scan(1000.0 + i * dt, op, pts, (0.0, 0.0), cloud, 0.92, len(pts)))
     return out
 

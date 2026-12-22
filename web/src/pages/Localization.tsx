@@ -2,6 +2,7 @@ import { Crosshair, LocateFixed, ScanSearch, Square } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { Pose } from "../api";
 import { MapCanvas } from "../components/MapCanvas";
+import { NavPanel } from "../components/NavPanel";
 import { Alert, Badge, Button, Card, CardHeader, Empty, Label, PageHeader, type Tone } from "../components/ui";
 import { useApp } from "../context";
 import { deg, fmt, pct } from "../util";
@@ -99,6 +100,7 @@ export function Localization() {
                 rows={[
                   ["Fit to the map", pct(loc.score)],
                   ["Not on the map", loc.changed === null ? "—" : `${pct(loc.changed)} of the points (people, moved things)`],
+                  ["Uncertainty (filter)", loc.sigma ? `±${fmt(loc.sigma[0] * 100, 1)} cm, ±${fmt(deg(loc.sigma[1]), 1)}°` : "—"],
                   ["Position", loc.pose ? `${fmt(loc.pose[0], 2)}, ${fmt(loc.pose[1], 2)} m` : "—"],
                   ["Heading", loc.pose ? `${fmt(deg(loc.pose[2]), 0)}°` : "—"],
                   [
@@ -121,6 +123,7 @@ export function Localization() {
               </div>
             </Card>
           )}
+          {loc && <NavPanel state={state} />}
           {loc?.status === "lost" && (
             <Alert variant="error" title="The robot is lost on this map">
               Its sweeps no longer fit the map. Place it by hand again or find it automatically - meanwhile its position only follows the leg odometry.

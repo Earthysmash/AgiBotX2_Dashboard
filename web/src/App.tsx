@@ -9,7 +9,7 @@ import { Dashboard } from "./pages/Dashboard";
 import { Localization } from "./pages/Localization";
 import { Mapping } from "./pages/Mapping";
 import { Recordings } from "./pages/Recordings";
-import { cx } from "./util";
+import { cx, EMBEDDED, fromConsole } from "./util";
 
 const VIEWS: Record<PageId, ComponentType> = { dashboard: Dashboard, mapping: Mapping, localization: Localization, recordings: Recordings };
 
@@ -29,12 +29,40 @@ export default function App() {
     const f = () => {
       setPage(pageFromHash());
       window.scrollTo({ top: 0 });
+      if (EMBEDDED) window.parent.postMessage({ type: "x2-onprem-page", page: pageFromHash() }, "*");
     };
     window.addEventListener("hashchange", f);
-    return () => window.removeEventListener("hashchange", f);
+    // inside the console: it picks the page (its own tabs)
+    const go = (e: MessageEvent) => {
+      if (EMBEDDED && fromConsole(e.origin) && e.data?.type === "x2-goto" && PAGES.includes(e.data.page)) window.location.hash = `#/${e.data.page}`;
+    };
+    window.addEventListener("message", go);
+    if (EMBEDDED) window.parent.postMessage({ type: "x2-onprem-page", page: pageFromHash() }, "*");
+    return () => {
+      window.removeEventListener("hashchange", f);
+      window.removeEventListener("message", go);
+    };
   }, []);
 
   const Page = VIEWS[page];
+  if (EMBEDDED)
+    return (
+      <div className="min-h-screen">
+        <main className="mx-auto max-w-(--breakpoint-2xl) p-1 md:p-2">
+          {offline && (
+            <Alert variant="error" title="X2 On-Prem is not answering" className="mb-6">
+              <span className="flex items-center gap-2">
+                <WifiOff className="h-4 w-4" /> The console starts it again from its On-Prem page.
+              </span>
+            </Alert>
+          )}
+          <Page />
+        </main>
+        <ConfirmHost />
+        <AskHost />
+        <Toasts />
+      </div>
+    );
   return (
     <div className="min-h-screen xl:flex">
       <Sidebar page={page} open={expanded || hovered} mobileOpen={mobileOpen} onHover={setHovered} onNavigate={() => setMobileOpen(false)} />

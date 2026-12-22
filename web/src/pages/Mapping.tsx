@@ -94,6 +94,12 @@ export function Mapping() {
               <CardHeader title={saved ? "4 · Use" : "1 · Prepare"} subtitle={saved ? `"${saved}" is saved on this PC` : "Before the robot starts building a map"} />
               {saved ? (
                 <div className="space-y-4">
+                  {(() => {
+                    const job = state.jobs.find((j) => j.map === saved && j.kind === "clean");
+                    if (!job || job.state === "done") return <Badge tone="success" dot>Cleaned: people voted off, 3D map saved</Badge>;
+                    if (job.state === "failed") return <Badge tone="error">Cleaning failed: {job.error}</Badge>;
+                    return <Badge tone="warning" dot>Cleaning the map ({job.step === "3D" ? "building the 3D map" : "voting over the run"})…</Badge>;
+                  })()}
                   <p className="text-sm text-gray-500 dark:text-gray-400">Open it on the Localization page to see where the robot is on it - placed by hand or found automatically.</p>
                   <Button onClick={() => openOnLocalization(saved)}>
                     <LocateFixed className="h-4 w-4" /> Find the robot on "{saved}"
@@ -133,6 +139,8 @@ export function Mapping() {
                     ["Sweeps", `${m.sweeps} (${m.added} added to the map)`],
                     ["Fitted to the map", m.matched_share === null ? "—" : pct(m.matched_share)],
                     ["Last fit", pct(m.score)],
+                    ["Refused by the filter", `${m.refused} (fits the odometry says cannot be right)`],
+                    ["People / moving now", m.changed === null ? "—" : pct(m.changed)],
                     ["Walked", `${fmt(m.path_m)} m`],
                     ["Recorded", `${m.recorded} sweeps`],
                   ]}
@@ -183,7 +191,12 @@ export function Mapping() {
                           <p className="text-theme-xs text-gray-500 dark:text-gray-400">{mp.saved ?? ""}</p>
                         </td>
                         <td className="py-3 pr-3 text-theme-sm text-gray-600 dark:text-gray-400">{mp.size_m ? `${mp.size_m[0]} × ${mp.size_m[1]} m` : "—"}</td>
-                        <td className="py-3 pr-3">{inUse ? <Badge tone="primary">In use</Badge> : <Badge>{mp.built === "live" ? "Mapped live" : mp.built ? "Rebuilt" : "Saved"}</Badge>}</td>
+                        <td className="py-3 pr-3">
+                          <div className="flex flex-wrap gap-1.5">
+                            {inUse ? <Badge tone="primary">In use</Badge> : <Badge>{mp.built === "live" ? "Mapped live" : mp.built ? "Rebuilt" : "Saved"}</Badge>}
+                            {mp.cleaned && <Badge tone="success">Cleaned{mp.points3d ? ` · 3D` : ""}</Badge>}
+                          </div>
+                        </td>
                         <td className="py-3">
                           <div className="flex justify-end gap-2">
                             <IconButton title={state.mode === "mapping" ? "Stop mapping first" : "Find the robot on this map"} disabled={state.mode === "mapping"} onClick={() => openOnLocalization(mp.name)}>

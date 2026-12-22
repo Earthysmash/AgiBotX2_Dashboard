@@ -13,6 +13,7 @@ connection and uses the robot's own values; these are the fallback.
 LIDAR = "/aima/hal/sensor/lidar_chest_front/lidar_pointcloud_down_sampling"
 LIDAR_FULL = "/aima/hal/sensor/lidar_chest_front/lidar_pointcloud"
 LEG_ODOM = "/aima/mc/leg_odometry"
+LIDAR_IMU = "/aima/hal/sensor/lidar_chest_front/imu"   # 200 Hz: recorded for later (deskewing, gyro fusion)
 TF_STATIC = "/tf_static"
 
 LIDAR_FRAME = "lidar_chest_front"

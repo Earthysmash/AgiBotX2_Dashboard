@@ -90,6 +90,10 @@ class OdomHistory:
     def newest(self):
         return self.t[-1] if self.t else None
 
+    def latest(self):
+        """(t, position, quaternion) of the newest message, or None."""
+        return (self.t[-1], self.p[-1], self.q[-1]) if self.t else None
+
     def oldest(self):
         return self.t[0] if self.t else None
 
@@ -207,6 +211,11 @@ class ScanBuilder:
         self.T_IL = Rigid.from_tq(t, q).inverse()       # the LiDAR's pose in the IMU frame
         t, q = static[(rm.TORSO_FRAME, rm.LIDAR_FRAME)]
         self.T_LT = Rigid.from_tq(t, q).inverse()       # the torso's pose in the LiDAR frame
+
+    def planar(self, odom_p, odom_q):
+        """The robot's planar pose (torso x, y and heading) in the odometry frame, from a leg odometry message."""
+        T_OT = Rigid.from_tq(odom_p, odom_q) @ self.T_IL @ self.T_LT
+        return float(T_OT.t[0]), float(T_OT.t[1]), math.atan2(T_OT.R[1, 0], T_OT.R[0, 0])
 
     def build(self, t, pts, odom_p, odom_q, keep_cloud=False):
         if len(pts) == 0:

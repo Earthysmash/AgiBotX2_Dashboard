@@ -4,7 +4,7 @@ import { fetchMap, getJSON, type MapMeta, type Pose, type View } from "../api";
 import { useApp } from "../context";
 import { cx } from "../util";
 
-export const COLORS = { robot: "#465FFF", path: "#FD853A", scan: "#E11D48", manual: "#F79009", warn: "#F79009", lost: "#F04438" };
+export const COLORS = { robot: "#465FFF", path: "#FD853A", scan: "#E11D48", moving: "#F79009", manual: "#F79009", warn: "#F79009", lost: "#F04438", plan: "#0BA5EC", waypoint: "#EE46BC" };
 
 type Props = {
   /** press = where the robot stands, drag = where it faces */
@@ -207,16 +207,48 @@ export function MapCanvas({ picking = false, onPose, height = "62vh", label, leg
         });
         g.stroke();
       }
-      if (v?.scan?.length) {
-        g.fillStyle = COLORS.scan;
-        const r = Math.max(1.2, Math.min(2.4, cm.scale * 0.025));     // small dots: the walls stay readable under them
-        for (const p of v.scan) {
+      if (v?.plan && v.plan.length > 1) {                            // the way of a trip to a waypoint
+        g.save();
+        g.strokeStyle = COLORS.plan;
+        g.lineWidth = 3;
+        g.setLineDash([8, 6]);
+        g.lineJoin = "round";
+        g.beginPath();
+        v.plan.forEach((p, i) => {
+          const [a, b] = S(p[0], p[1]);
+          if (i) g.lineTo(a, b);
+          else g.moveTo(a, b);
+        });
+        g.stroke();
+        g.restore();
+      }
+      for (const wp of v?.waypoints ?? []) {
+        const [a, b] = S(wp.x, wp.y);
+        g.fillStyle = COLORS.waypoint;
+        g.beginPath();
+        g.arc(a, b, 6, 0, Math.PI * 2);
+        g.fill();
+        g.strokeStyle = COLORS.waypoint;
+        g.lineWidth = 2;
+        g.beginPath();
+        g.moveTo(a, b);
+        g.lineTo(a + Math.cos(wp.yaw) * 16, b - Math.sin(wp.yaw) * 16);
+        g.stroke();
+        g.font = "600 12px Outfit, sans-serif";
+        g.fillText(wp.name, a + 9, b - 8);
+      }
+      const dots = (pts: [number, number][], colour: string, r: number) => {
+        g.fillStyle = colour;
+        for (const p of pts) {
           const [a, b] = S(p[0], p[1]);
           g.beginPath();
           g.arc(a, b, r, 0, Math.PI * 2);
           g.fill();
         }
-      }
+      };
+      const r = Math.max(1.2, Math.min(2.4, cm.scale * 0.025));     // small dots: the walls stay readable under them
+      if (v?.scan?.length) dots(v.scan, COLORS.scan, r);
+      if (v?.moving?.length) dots(v.moving, COLORS.moving, r * 1.4);   // people / moved things: not part of the map
       const robot = (p: Pose, color: string, faint = false) => {
         const [x, y] = S(p[0], p[1]);
         const r = Math.max(7, 0.22 * cm.scale);
@@ -392,7 +424,10 @@ export function MapCanvas({ picking = false, onPose, height = "62vh", label, leg
           {[
             { label: "Robot", color: COLORS.robot },
             { label: "Path", color: COLORS.path },
+            { label: "Way to the waypoint", color: COLORS.plan },
+            { label: "Waypoints", color: COLORS.waypoint },
             { label: "LiDAR now", color: COLORS.scan },
+            { label: "People / moving", color: COLORS.moving },
             { label: "Walls", color: dark ? WALL.dark : WALL.light },
           ].map((it) => (
             <span key={it.label} className="flex items-center gap-2 text-theme-xs text-gray-500 dark:text-gray-400">

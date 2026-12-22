@@ -66,17 +66,19 @@ class OccupancyGrid:
         self.version += 1
         return True
 
-    def insert(self, pose, points, sensor=(0.0, 0.0)):
-        """Add a sweep seen from `pose` (x, y, yaw on this map): the cells of its points become more occupied, the cells
-        between the LiDAR and the nearest point in each direction more free. False if the sweep was not added."""
+    def sweep_cells(self, pose, points, sensor=(0.0, 0.0), moving=None):
+        """Cells a sweep seen from `pose` touches -> (hit cells, cleared cells) as flat indices of self.l, or None when
+        the grid would grow too large. Hit: the cells of its points (not the `moving` ones - people). Cleared: the
+        cells between the LiDAR and the nearest point in each direction (people's points included: the floor up to
+        them is empty). Grows the grid when needed."""
         if len(points) == 0:
-            return False
+            return np.zeros(0, np.int64), np.zeros(0, np.int64)
         P = to_world(pose, points)
         s = to_world(pose, [sensor])[0]
         lo = np.minimum(P.min(axis=0), s) - 1.0
         hi = np.maximum(P.max(axis=0), s) + 1.0
         if not self.ensure(lo[0], lo[1], hi[0], hi[1]):
-            return False
+            return None
         w = self.l.shape[1]
         rel = P - s
         dist = np.hypot(rel[:, 0], rel[:, 1])
@@ -100,9 +102,20 @@ class OccupancyGrid:
                 fy = (s[1] + u[:, 1:] * tt)[mask]
                 cx, cy = self.cell_of(np.column_stack((fx, fy)))
                 free_lin = np.unique(cy * w + cx)
-        hx, hy = self.cell_of(P)
+        solid = P if moving is None or not np.any(moving) else P[~np.asarray(moving, bool)]
+        hx, hy = self.cell_of(solid)
         hit_lin = np.unique(hy * w + hx)
-        free_lin = np.setdiff1d(free_lin, hit_lin, assume_unique=True)
+        return hit_lin, np.setdiff1d(free_lin, hit_lin, assume_unique=True)
+
+    def insert(self, pose, points, sensor=(0.0, 0.0), moving=None):
+        """Add a sweep seen from `pose` (x, y, yaw on this map): its hit cells become more occupied, its cleared cells
+        more free (see sweep_cells). False if the sweep was not added."""
+        if len(points) == 0:
+            return False
+        cells = self.sweep_cells(pose, points, sensor, moving)
+        if cells is None:
+            return False
+        hit_lin, free_lin = cells
         flat = self.l.reshape(-1)
         flat[free_lin] = np.maximum(flat[free_lin] + MISS, L_MIN)
         flat[hit_lin] = np.minimum(flat[hit_lin] + HIT, L_MAX)

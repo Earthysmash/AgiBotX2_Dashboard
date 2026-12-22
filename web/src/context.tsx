@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { EMBEDDED, fromConsole } from "./util";
 import { getJSON, post, type State } from "./api";
 
 export type ToastKind = "success" | "error" | "warning" | "info";
@@ -68,6 +69,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const t = setInterval(refresh, 1000);
     return () => clearInterval(t);
   }, [refresh]);
+
+  useEffect(() => {
+    if (!EMBEDDED) return;
+    const on = (e: MessageEvent) => {
+      if (!fromConsole(e.origin) || e.data?.type !== "x2-theme") return;
+      document.documentElement.classList.toggle("dark", !!e.data.dark);
+      setDark(!!e.data.dark);
+    };
+    window.addEventListener("message", on);
+    return () => window.removeEventListener("message", on);
+  }, []);
 
   const toggleDark = useCallback(() => {
     const next = !document.documentElement.classList.contains("dark");

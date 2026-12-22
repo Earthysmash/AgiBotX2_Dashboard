@@ -77,9 +77,27 @@ code, png, hdr = req("/api/map.png")
 check("the live map picture comes with its placement", code == 200 and png[:8] == b"\x89PNG\r\n\x1a\n"
       and float(hdr["X-Map-Res"]) == 0.05 and int(hdr["X-Map-Width"]) > 100 and hdr["X-Map-Key"] == st["map_key"])
 code, v, _ = req("/api/view")
-check("the view has the robot, its path and the sweep", v["frame"] == "map" and len(v["path"]) > 100 and len(v["scan"]) > 50)
+check("the view has the robot, its path and the sweep", v["frame"] == "map" and len(v["path"]) > 100 and len(v["scan"]) > 50
+      and "moving" in v)
+code, raw, hdr = req("/api/map3d")
+check("the 3D point map grows while mapping", code == 200 and int(hdr["X-Map3D-Count"]) > 500 and len(raw) == 12 * int(hdr["X-Map3D-Count"])
+      and hdr["X-Map3D-Key"].startswith("live:"), f"{hdr.get('X-Map3D-Count')}")
+code, raw, hdr = req("/api/scan3d")
+check("the newest sweep in 3D", code == 200 and int(hdr["X-Scan3D-Count"]) > 100)
 code, r, _ = req("/api/mapping/stop", {"save": True})
-check("stop and save", code == 200 and r["saved"] and r["map"]["name"] == "Hall A")
+check("stop and save (then cleaned)", code == 200 and r["saved"] and r["map"]["name"] == "Hall A" and r["cleaning"])
+check("localizing waits while the map is cleaned", req("/api/localize/start", {"map": "Hall A"})[0] in (200, 409))
+req("/api/localize/stop", {})
+for _ in range(300):
+    jobs = [j for j in req("/api/state")[1]["jobs"] if j["map"] == "Hall A"]
+    if jobs and jobs[0]["state"] != "running":
+        break
+    time.sleep(0.1)
+check("the clean job finishes", jobs and jobs[0]["state"] == "done" and jobs[0]["kind"] == "clean", f"{jobs}")
+saved = json.loads((Path(tmp) / "maps" / "Hall A" / "map.json").read_text(encoding="utf-8"))
+check("the saved map is the cleaned one, with its 3D points", saved.get("cleaned") and saved.get("points3d", 0) > 1000
+      and (Path(tmp) / "maps" / "Hall A" / "cloud3d.npz").exists() and (Path(tmp) / "maps" / "Hall A" / "poses.npz").exists(),
+      f"{saved.get('points3d')} points")
 code, st, _ = req("/api/state")
 check("the map and its recording are listed", [x["name"] for x in st["maps"]] == ["Hall A"]
       and st["sessions"][0]["name"] == "Hall A" and st["sessions"][0]["sweeps"] == len(scans))
@@ -112,12 +130,13 @@ check("rebuild needs an existing recording", req("/api/sessions/rebuild", {"sess
 code, r, _ = req("/api/sessions/rebuild", {"session": "Hall A", "map": "Hall A rebuilt"})
 check("rebuild starts", code == 200 and r["state"] == "running")
 for _ in range(300):
-    jobs = req("/api/state")[1]["jobs"]
+    jobs = [j for j in req("/api/state")[1]["jobs"] if j["map"] == "Hall A rebuilt"]
     if jobs and jobs[0]["state"] != "running":
         break
     time.sleep(0.1)
 check("rebuild finishes and the map is listed", jobs[0]["state"] == "done" and "Hall A rebuilt" in [x["name"] for x in req("/api/state")[1]["maps"]],
       f"{jobs}")
+check("a rebuilt map is cleaned too", json.loads((Path(tmp) / "maps" / "Hall A rebuilt" / "map.json").read_text(encoding="utf-8")).get("cleaned"))
 check("rebuilding onto an existing name is refused", req("/api/sessions/rebuild", {"session": "Hall A", "map": "Hall A"})[0] == 409)
 
 req("/api/mapping/start", {"name": "scrap"})
@@ -201,6 +220,28 @@ eng.on_tf_static({"transforms": [{"header": {"frame_id": "base_link"}, "child_fr
                                                 "rotation": {"x": 0.49707, "y": -0.50439, "z": -0.49729, "w": 0.50122}}}]}, 51.1)
 check("the robot's own mounting is used once both parts came, in any messages", req("/api/state")[1]["frames"] == "read from the robot"
       and abs(eng.builder.T_LT.inverse().t[2] - 0.1816) < 1e-9)
+
+# ---- Go to a waypoint: only from this PC's page, and only on a map
+def motion(path, body, header=True):
+    r = urllib.request.Request(BASE + path, data=json.dumps(body).encode(), method="POST",
+                               headers={"Content-Type": "application/json", **({"X-X2-OnPrem": "1"} if header else {})})
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            return resp.status, json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}")
+
+
+code, st = req("/api/state")[:2]
+check("state carries the trip and the waypoints of the map in use", code == 200 and "nav" in st and "waypoints" in st)
+check("Go without the page's own header (another site): refused", motion("/api/nav/go", {"name": "x"}, header=False)[0] == 403)
+check("saving a waypoint without it: refused too", motion("/api/nav/waypoints", {"name": "x"}, header=False)[0] == 403)
+req("/api/localize/stop", {})
+code, r = motion("/api/nav/go", {"name": "Desk"})
+check("Go with no map open: refused, says why", code == 409 and "map" in r.get("detail", ""), str(r))
+code, r = req("/api/nav/stop", {})[:2]
+check("Stop is always allowed", code == 200)
+check("the view carries the way and the waypoints", {"plan", "waypoints"} <= set(req("/api/view")[1]))
 
 server.should_exit = True
 done()
